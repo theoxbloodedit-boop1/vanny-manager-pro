@@ -23,6 +23,9 @@ import {
   CloudCheck,
   MessageSquare,
   FileText,
+  ScanLine,
+  Undo2,
+  RotateCcw,
 } from "lucide-react";
 import {
   Button,
@@ -51,6 +54,7 @@ interface Branch {
 interface Product {
   id: string;
   name: string;
+  barcode?: string | null;
   categoryName?: string | null;
   priceUsdMinor?: number | null;
   priceCdfMinor?: number | null;
@@ -88,11 +92,42 @@ interface PendingSale {
   branchId: string;
   currency: Currency;
   paymentMethod: string;
+  /**
+   * ADR-0025 — clé idéempotente (UUID) générée côté client. Rend la vente
+   * réentrante sûre : une re-soumission (double pression, retry réseau, flush
+   * de la queue hors-ligne) retourne la vente originale au lieu de créer un
+   * doublon. Conservée dans la queue pour que le flush soit lui aussi sûr.
+   */
+  idempotencyKey: string;
+  /** Remise en minor units (≤ total). 0 = aucune remise. */
+  discountMinor?: number;
   customerId?: string | undefined;
   customerName: string;
   customerPhone?: string | undefined;
   items: SaleItem[];
 }
+
+/** Génère une clé idéempotente côté client (UUID v4 via Web Crypto). */
+function newIdempotencyKey(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    // Fallback sans crypto.randomUUID (ancien navigateur) : UUID v4 manuel.
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === "x" ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  }
+}
+
+/** Méthodes de paiement du moteur de vente. */
+const PAYMENT_METHODS: Array<{ value: string; label: string }> = [
+  { value: "cash", label: "Argent comptant" },
+  { value: "card", label: "Carte / Mobile Money" },
+  { value: "transfer", label: "Virement" },
+  { value: "credit", label: "Crédit client" },
+];
 
 /** Queue hors-ligne : ventes enregistrées sans réseau, synchronisées au rebond. */
 const QUEUE_KEY = "vanny:sales-queue:v1";
@@ -141,6 +176,9 @@ export default function SalesPage() {
   const [printer, setPrinter] = useState<PrinterDevice | null>(null);
   const [printerName, setPrinterName] = useState<string>("");
   const [currency, setCurrency] = useState<Currency>("CDF");
+  const [paymentMethod, setPaymentMethod] = useState<string>("cash");
+  const [discountInput, setDiscountInput] = useState<string>("");
+  const [barcode, setBarcode] = useState<string>("");
   const [online, setOnline] = useState<boolean>(
     () => (typeof navigator === "undefined" ? true : navigator.onLine),
   );
@@ -149,6 +187,7 @@ export default function SalesPage() {
   );
   const [lastInvoice, setLastInvoice] = useState<{ data: InvoiceData; pdf: Blob } | null>(null);
   const [sendingInvoice, setSendingInvoice] = useState(false);
+  const [actionError, setActionError] = useState<string>("");
 
   const formatAmount = (minor: number) =>
     new Intl.NumberFormat("fr-FR").format(minor) + " " + currency;
@@ -233,6 +272,25 @@ export default function SalesPage() {
       return [...prev, { productId: p.id, name: p.name, qty: 1, unitPriceMinor: price }];
     });
   };
+
+  // Scanner code-barres (USB/Bluetooth → saisie du code) : recherche du
+  // produit par code-barres et ajout automatique au panier.
+  const searchByBarcode = useMutation({
+    mutationFn: async () => {
+      const code = barcode.trim();
+      if (!code) return;
+      const found = await getJson<Product[]>(`/api/products?q=${encodeURIComponent(code)}`);
+      const match = found.find((p) => p.barcode === code) ?? found[0];
+      if (!match) throw new Error(`Aucun produit pour le code-barres « ${code} ».`);
+      if (!hasPriceInCurrency(match)) {
+        throw new Error(`« ${match.name} » n'a pas de prix en ${currency}.`);
+      }
+      addProduct(match);
+      setBarcode("");
+    },
+    onError: (e: Error) => setError(e.message),
+  });
+
   const setQty = (productId: string, qty: number) => {
     setCart((prev) =>
       prev
@@ -245,6 +303,10 @@ export default function SalesPage() {
   };
 
   const totalMinor = cart.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0);
+
+  // Remise en minor units, bornée au total du panier (comme le serveur).
+  const discountMinor = Math.max(0, Math.min(parseInt(discountInput || "0", 10) || 0, totalMinor));
+  const paidMinor = Math.max(0, totalMinor - discountMinor);
 
   const chooseCustomer = (c: Customer) => {
     setCustomerId(c.id);
@@ -297,6 +359,27 @@ export default function SalesPage() {
     onError: (e: Error) => setError(e.message),
   });
 
+  // Annulation / remboursement d'une vente récente (PATCH /api/sales/[id]).
+  const saleActionMut = useMutation({
+    mutationFn: async ({ id, action }: { id: string; action: "cancel" | "refund" }) => {
+      const res = await fetch(`/api/sales/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || "Action impossible");
+      return data;
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sales"] });
+      qc.invalidateQueries({ queryKey: ["products"] });
+      qc.invalidateQueries({ queryKey: ["customers"] });
+      setActionError("");
+    },
+    onError: (e: Error) => setActionError(e.message),
+  });
+
   const saveSaleMut = useMutation({
     mutationFn: async () => {
       if (!branchId) throw new Error("Choisissez une succursale.");
@@ -305,7 +388,12 @@ export default function SalesPage() {
       const payload: PendingSale = {
         branchId,
         currency,
-        paymentMethod: "cash",
+        paymentMethod,
+        // Clé idéempotente générée côté client : une re-soumission (double
+        // pression, retry, flush de la queue hors-ligne) ne peut jamais
+        // comptabiliser la vente deux fois (ADR-0025).
+        idempotencyKey: newIdempotencyKey(),
+        discountMinor,
         customerId: customerId ?? undefined,
         customerName,
         customerPhone: customerPhone || undefined,
@@ -350,13 +438,14 @@ export default function SalesPage() {
         customerPhone: soldCustomerPhone,
         sellerName,
         currency,
-        paymentMethod: "cash",
+        paymentMethod,
         lines: sold.map((c) => ({
           name: c.name,
           qty: c.qty,
           unitPriceMinor: c.unitPriceMinor,
         })),
         totalMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0),
+        discountMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0) - paidMinor,
         dateLabel: new Date().toLocaleString("fr-FR"),
       };
       const pdf = buildInvoicePdf(invoiceData);
@@ -494,6 +583,31 @@ export default function SalesPage() {
         <div className="space-y-6">
           <Reveal delay={0.1}>
             <Card title="Catalogue" subtitle="Appuyez sur + pour ajouter au panier." icon={Package}>
+              <div className="mb-3">
+                <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
+                  <div className="flex gap-2">
+                    <Input
+                      value={barcode}
+                      onChange={(e) => setBarcode(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          searchByBarcode.mutate();
+                        }
+                      }}
+                      placeholder="Ex. 8410000000001"
+                    />
+                    <Button
+                      variant="outline"
+                      className="shrink-0"
+                      loading={searchByBarcode.isPending}
+                      onClick={() => searchByBarcode.mutate()}
+                    >
+                      <ScanLine className="size-4" /> Ajouter
+                    </Button>
+                  </div>
+                </Field>
+              </div>
               {products.isLoading ? (
                 <div className="flex justify-center py-4"><RefreshCw className="size-4 animate-spin" /></div>
               ) : (products.data?.length ?? 0) === 0 ? (
@@ -570,6 +684,16 @@ export default function SalesPage() {
                     <span>Total</span>
                     <span className="tabular-nums">{formatAmount(totalMinor)}</span>
                   </li>
+                  {discountMinor > 0 && (
+                    <li className="flex items-center justify-between text-sm text-muted-foreground">
+                      <span>Remise</span>
+                      <span className="tabular-nums">- {formatAmount(discountMinor)}</span>
+                    </li>
+                  )}
+                  <li className="flex items-center justify-between border-t border-border pt-2 text-base font-bold">
+                    <span>À payer</span>
+                    <span className="tabular-nums">{formatAmount(paidMinor)}</span>
+                  </li>
                 </ul>
               )}
             </Card>
@@ -627,6 +751,25 @@ export default function SalesPage() {
             <Card title="Valider la vente" icon={Send}>
               <div className="space-y-3">
                 <ApiErrorText error={saveSaleMut.error ? String(saveSaleMut.error) : ""} />
+                <Field label="Moyen de paiement">
+                  <Select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
+                    {PAYMENT_METHODS.map((m) => (
+                      <option key={m.value} value={m.value}>{m.label}</option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field
+                  label="Remise (en minor units)"
+                  hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
+                >
+                  <Input
+                    type="number"
+                    min={0}
+                    value={discountInput}
+                    onChange={(e) => setDiscountInput(e.target.value)}
+                    placeholder="0"
+                  />
+                </Field>
                 <Button
                   className="w-full"
                   loading={saveSaleMut.isPending}
@@ -689,16 +832,52 @@ export default function SalesPage() {
                 ) : (
                   <ul className="divide-y divide-border">
                     {sales.data?.map((s) => (
-                      <li key={s.id} className="flex items-center justify-between py-2">
+                      <li key={s.id} className="flex items-center justify-between gap-2 py-2">
                         <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold">{s.sellerName ?? "Vendeur"}</p>
+                          <p className="truncate text-sm font-semibold">
+                            {s.sellerName ?? "Vendeur"}
+                            {s.status !== "completed" && (
+                              <span className="ml-2 align-middle">
+                                <Badge tone={s.status === "refunded" ? "warning" : "danger"}>
+                                  {s.status === "voided" ? "Annulée" : "Remboursée"}
+                                </Badge>
+                              </span>
+                            )}
+                          </p>
                           <p className="text-xs text-muted-foreground">{new Date(s.createdAt).toLocaleString("fr-FR")}</p>
                         </div>
-                        <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor))}</span>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {s.status === "completed" && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                className="h-8 w-8 p-0"
+                                title="Annuler la vente"
+                                aria-label="Annuler la vente"
+                                onClick={() => saleActionMut.mutate({ id: s.id, action: "cancel" })}
+                                disabled={saleActionMut.isPending}
+                              >
+                                <Undo2 className="size-4" />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                className="h-8 w-8 p-0"
+                                title="Rembourser la vente"
+                                aria-label="Rembourser la vente"
+                                onClick={() => saleActionMut.mutate({ id: s.id, action: "refund" })}
+                                disabled={saleActionMut.isPending}
+                              >
+                                <RotateCcw className="size-4" />
+                              </Button>
+                            </>
+                          )}
+                          <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor))}</span>
+                        </div>
                       </li>
                     ))}
                   </ul>
                 )}
+                {actionError && <ApiErrorText error={actionError} />}
               </Card>
             </Reveal>
           )}

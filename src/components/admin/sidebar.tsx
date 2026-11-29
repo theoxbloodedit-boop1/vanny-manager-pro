@@ -13,6 +13,7 @@ import {
   Truck,
   Smartphone,
   ScrollText,
+  BarChart3,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -37,7 +38,8 @@ export type AdminSection =
   | "expenses"
   | "suppliers"
   | "sync"
-  | "activity";
+  | "activity"
+  | "rapports";
 
 interface NavItem {
   id: AdminSection;
@@ -55,6 +57,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
+  { id: "rapports", label: "Rapports", icon: BarChart3, perm: ["reports.view"] },
   { id: "catalog", label: "Catalogue", icon: Package, perm: ["products.view"] },
   { id: "stock", label: "Stock", icon: Boxes, perm: ["inventory.view"] },
   { id: "vault", label: "Coffre-fort", icon: Banknote, perm: ["vault.view"] },

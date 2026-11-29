@@ -31,7 +31,8 @@ export type SuiteName =
   | "phone"
   | "scratch"
   | "reconnect"
-  | "vault";
+  | "vault"
+  | "pos-reports";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -42,6 +43,7 @@ const PORTS: Record<string, number> = {
   scratch: 55438,
   reconnect: 55439,
   vault: 55440,
+  "pos-reports": 55441,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -52,6 +54,7 @@ const DATA_DIRS: Record<string, string> = {
   scratch: "/tmp/vanny-pg-scratch",
   reconnect: "/tmp/vanny-pg-reconnect",
   vault: "/tmp/vanny-pg-vault",
+  "pos-reports": "/tmp/vanny-pg-pos-reports",
 };
 
 export interface HarnessUrls {

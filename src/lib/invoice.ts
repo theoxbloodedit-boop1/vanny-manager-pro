@@ -32,6 +32,8 @@ export interface InvoiceData {
   paymentMethod: string;
   lines: InvoiceLine[];
   totalMinor: number;
+  /** Remise en minor units (0 = aucune). Le montant payé = total - remise. */
+  discountMinor?: number;
   saleId?: string;
   dateLabel: string;
 }
@@ -116,6 +118,30 @@ export function buildInvoicePdf(data: InvoiceData): Blob {
   doc.text(formatMoney(data.totalMinor, data.currency), right, cursor, {
     align: "right",
   });
+
+  // Remise + montant payé (le montant payé = total - remise).
+  const discount = data.discountMinor ?? 0;
+  if (discount > 0) {
+    cursor += 18;
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(11);
+    doc.setTextColor(150);
+    doc.text("Remise", margin, cursor);
+    doc.text(`- ${formatMoney(discount, data.currency)}`, right, cursor, {
+      align: "right",
+    });
+    doc.setTextColor(0);
+    cursor += 18;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    doc.text("MONTANT PAYÉ", margin, cursor);
+    doc.text(
+      formatMoney(data.totalMinor - discount, data.currency),
+      right,
+      cursor,
+      { align: "right" },
+    );
+  }
 
   // Paiement.
   cursor += 22;

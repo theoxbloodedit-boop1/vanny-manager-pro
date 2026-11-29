@@ -18,6 +18,7 @@ import {
   Truck,
   Smartphone,
   ScrollText,
+  ChartLine,
 } from "lucide-react";
 import { signOut } from "@/lib/auth-client";
 import {
@@ -54,6 +55,7 @@ import { StockPanel } from "@/components/stock-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { BrandingPanel } from "@/components/branding-panel";
 import { VaultPanel } from "@/components/vault-panel";
+import { ReportsPanel } from "@/components/reports-panel";
 import {
   ExpensePanel,
   SupplierPanel,
@@ -476,6 +478,7 @@ export default function AdminPage() {
                     [
                       { id: "catalog" as AdminSection, label: "Catalogue", icon: Package },
                       { id: "stock" as AdminSection, label: "Stock", icon: Boxes },
+                      { id: "rapports" as AdminSection, label: "Rapports", icon: ChartLine },
                       { id: "vault" as AdminSection, label: "Coffre-fort", icon: Banknote },
                       { id: "expenses" as AdminSection, label: "Dépenses", icon: Banknote },
                       { id: "suppliers" as AdminSection, label: "Fournisseurs", icon: Truck },
@@ -999,6 +1002,11 @@ export default function AdminPage() {
           {/* ---- JOURNAL D'ACTIVITÉ ---- */}
           {section === "activity" && (
             <ActivityPanel />
+          )}
+
+          {/* ---- RAPPORTS / BI ---- */}
+          {section === "rapports" && (
+            <ReportsPanel />
           )}
           </motion.div>
           </AnimatePresence>
