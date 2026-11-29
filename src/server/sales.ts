@@ -3,12 +3,13 @@ import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { members, users } from "../db/schema/auth";
 import { branches } from "../db/schema/org";
-import { stockMovements } from "../db/schema/catalog";
+import { products, stockMovements } from "../db/schema/catalog";
 import { customers, sales, salesItems } from "../db/schema/sales";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
+import { currentQty, lockProduct } from "./inventory";
 
 /**
  * SALES — système de vente (point de vente) pour les vendeurs et l'équipe.
@@ -39,6 +40,18 @@ const saleBody = z.object({
   customerName: z.string().min(1).max(120).optional(),
   /** Numéro WhatsApp du client — capturé à la vente. */
   customerPhone: z.string().max(32).optional(),
+  /**
+   * ADR-0025 — IDEMPOTENCE. Clé client (UUID) qui rend la vente réentrante
+   * sûre : une re-soumission de la même clé retourne la vente originale
+   * au lieu de créer un doublon (défense contre le double-tap, la rétry
+   * réseau, le flush de la queue hors-ligne).
+   */
+  idempotencyKey: z.string().uuid().optional(),
+  /**
+   * ADR-0025 — REMISE en minor units, ≤ total des lignes. Le montant payé
+   * = total - remise. 0 = aucune remise.
+   */
+  discountMinor: z.number().int().min(0).optional(),
   items: z.array(saleItemBody).min(1).max(200),
 });
 
@@ -115,7 +128,21 @@ export async function saveCustomer(headers: Headers, raw: unknown) {
   });
 }
 
-/** Create a sale (ticket). Decreases stock, updates the customer's credit. */
+/**
+ * Create a sale (ticket). Decreases stock, updates the customer's credit.
+ *
+ * ADR-0025 — fiabilité transactionnelle :
+ *  - ANTIDOUBLONNAGE : si `idempotencyKey` est fournie, on retourne la vente
+ *    existante au lieu de créer un doublon (le flush de la queue hors-ligne,
+ *    une double pression ou une retry réseau ne peut jamais comptabiliser deux
+ *    fois la même vente). L'index unique (org_id, idempotency_key) est la
+ *    protection finale au niveau base.
+ *  - ACTION DE STOCK : pour chaque ligne stockée, verrou advisory + vérification
+ *    du stock disponible — un stock négatif est rejeté (409 INSUFFICIENT_STOCK),
+ *    exactement comme pour les transferts/ajustements.
+ *  - REMISE : `discountMinor` est appliquée sur le total ; le montant payé est
+ *    `totalMinor - discountMinor` (toujours ≥ 0).
+ */
 export async function createSale(headers: Headers, raw: unknown) {
   const body = saleBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
@@ -124,9 +151,25 @@ export async function createSale(headers: Headers, raw: unknown) {
     throw new ApiError(400, "INVALID", "Un client est nécessaire pour la vente.");
   }
 
-  const saleId = uuidv7();
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "sales.create", branchId: body.branchId });
+
+    // --- ANTIDOUBLONNAGE : la clé existe déjà ? → retourner la vente originale.
+    if (body.idempotencyKey) {
+      const existing = await db
+        .select({ id: sales.id, totalMinor: sales.totalMinor, customerId: sales.customerId })
+        .from(sales)
+        .where(and(eq(sales.orgId, orgId), eq(sales.idempotencyKey, body.idempotencyKey)))
+        .limit(1);
+      if (existing.length > 0) {
+        return {
+          saleId: existing[0]!.id,
+          totalMinor: Number(existing[0]!.totalMinor),
+          customerId: existing[0]!.customerId,
+          duplicate: true,
+        };
+      }
+    }
 
     // Resolve the seller (member id + display name) for the receipt.
     const sellerRows = await db
@@ -184,10 +227,49 @@ export async function createSale(headers: Headers, raw: unknown) {
       }
     }
 
-    // Total + line items + stock decrease, in one transaction.
+    // Total + line items.
     const lineTotals = body.items.map((it) => it.qty * it.unitPriceMinor);
     const totalMinor = lineTotals.reduce((a, b) => a + b, 0);
 
+    // --- REMISE : ne peut jamais dépasser le total (le montant payé reste ≥ 0).
+    const discountMinor = body.discountMinor ?? 0;
+    if (discountMinor > totalMinor) {
+      throw new ApiError(400, "INVALID_DISCOUNT", "La remise ne peut pas dépasser le total de la vente.");
+    }
+
+    // --- ACTION DE STOCK : verrou advisory + vérification pour chaque ligne.
+    // Empêche un stock négatif en cas de ventes concurrentes (Scénario 4).
+    const stockedLines = body.items.filter((it) => it.productId);
+    const seenProducts = new Set<string>();
+    for (const it of stockedLines) {
+      if (seenProducts.has(it.productId!)) continue;
+      seenProducts.add(it.productId!);
+      // Vérifie que le produit existe et n'est pas un service (pas de stock).
+      const [prod] = await db
+        .select({ kind: products.kind })
+        .from(products)
+        .where(and(eq(products.id, it.productId!), eq(products.orgId, orgId)))
+        .limit(1);
+      if (!prod) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
+      if (prod.kind === "service") {
+        throw new ApiError(409, "SERVICE_NO_STOCK", "Les services ne touchent pas le stock.");
+      }
+      await lockProduct(db, orgId, it.productId!);
+      const available = await currentQty(db, orgId, body.branchId, it.productId!);
+      // Somme des quantités demandées pour ce produit dans la vente.
+      const requested = stockedLines
+        .filter((l) => l.productId === it.productId)
+        .reduce((a, l) => a + l.qty, 0);
+      if (available < requested) {
+        throw new ApiError(
+          409,
+          "INSUFFICIENT_STOCK",
+          `Stock insuffisant : ${available} en stock, ${requested} demandés.`,
+        );
+      }
+    }
+
+    const saleId = uuidv7();
     const [saleRow] = await db
       .insert(sales)
       .values({
@@ -201,6 +283,8 @@ export async function createSale(headers: Headers, raw: unknown) {
         currency: body.currency,
         paymentMethod: body.paymentMethod,
         status: "completed",
+        idempotencyKey: body.idempotencyKey ?? null,
+        discountMinor,
       })
       .returning({ id: sales.id });
 
@@ -221,8 +305,6 @@ export async function createSale(headers: Headers, raw: unknown) {
       );
 
     // Decrease stock: one `sale` movement per line (qtyDelta negative).
-    // Only lines tied to a catalogue product affect stock (product_id is NOT NULL).
-    const stockedLines = body.items.filter((it) => it.productId);
     if (stockedLines.length > 0) {
       await db
         .insert(stockMovements)
@@ -240,15 +322,22 @@ export async function createSale(headers: Headers, raw: unknown) {
         );
     }
 
-    // Credit sale: increase the customer's outstanding credit.
+    // Credit sale: increase the customer's outstanding credit (montant payé).
     if (body.paymentMethod === "credit" && customerId) {
+      const paidMinor = totalMinor - discountMinor;
       await db
         .update(customers)
-        .set({ creditMinor: sql`${customers.creditMinor} + ${totalMinor}`, updatedAt: new Date() })
+        .set({ creditMinor: sql`${customers.creditMinor} + ${paidMinor}`, updatedAt: new Date() })
         .where(eq(customers.id, customerId));
     }
 
-    return { saleId: saleRow!.id, totalMinor, customerId };
+    return {
+      saleId: saleRow!.id,
+      totalMinor,
+      discountMinor,
+      customerId,
+      duplicate: false,
+    };
   });
 }
 
@@ -309,4 +398,161 @@ export async function salesTodayStats(headers: Headers, query: URLSearchParams) 
   );
   const r = row[0] ?? { count: 0, totalMinor: 0 };
   return { count: Number(r.count), totalMinor: Number(r.totalMinor) };
+}
+
+/**
+ * ADR-0025 — ANNULATION d'une vente (statut `voided`).
+ *
+ * L'annulation est un ANNULATION COMPTABILISEE, pas une suppression : la vente
+ * reste dans l'historique avec son statut. Le stock est restauré (mouvement
+ * `return` positif) et le crédit client est re-ajusté si la vente était à
+ * crédit. L'opération est atomique et verrouillée sur les produits.
+ *
+ * Permission : `sales.cancel`.
+ */
+export async function cancelSale(headers: Headers, saleId: string) {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "sales.cancel" });
+
+    const [sale] = await db
+      .select({
+        id: sales.id,
+        branchId: sales.branchId,
+        customerId: sales.customerId,
+        paymentMethod: sales.paymentMethod,
+        totalMinor: sales.totalMinor,
+        discountMinor: sales.discountMinor,
+        status: sales.status,
+      })
+      .from(sales)
+      .where(and(eq(sales.id, saleId), eq(sales.orgId, orgId)))
+      .limit(1);
+    if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
+    if (sale.status !== "completed") {
+      throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être annulée.");
+    }
+
+    // Restauration du stock : une ligne `return` positive par produit stocké.
+    const items = await db
+      .select({ productId: salesItems.productId, qty: salesItems.qty })
+      .from(salesItems)
+      .where(eq(salesItems.saleId, saleId));
+    const byProduct = new Map<string, number>();
+    for (const it of items) {
+      if (!it.productId) continue;
+      byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
+    }
+    for (const [productId, qty] of byProduct) {
+      await lockProduct(db, orgId, productId);
+      await db.insert(stockMovements).values({
+        id: uuidv7(),
+        orgId,
+        branchId: sale.branchId,
+        productId,
+        type: "return",
+        qtyDelta: qty,
+        reference: sale.id,
+        reason: "annulation de vente",
+        createdById: userId,
+      });
+    }
+
+    // Statut annulé.
+    await db
+      .update(sales)
+      .set({ status: "voided", updatedAt: new Date() })
+      .where(eq(sales.id, saleId));
+
+    // Crédit client : on reverse le montant payé (crédit → 0).
+    if (sale.paymentMethod === "credit" && sale.customerId) {
+      const paidMinor = Number(sale.totalMinor) - Number(sale.discountMinor);
+      await db
+        .update(customers)
+        .set(
+          { creditMinor: sql`GREATEST(${customers.creditMinor} - ${paidMinor}, 0)`, updatedAt: new Date() },
+        )
+        .where(eq(customers.id, sale.customerId));
+    }
+
+    return { ok: true, saleId, status: "voided" as const };
+  });
+}
+
+/**
+ * ADR-0025 — REMBOURSEMENT d'une vente (statut `refunded`).
+ *
+ * Diffère de l'annulation : le remboursement est un retour de marchandises
+ * après encaissement — on restaure le stock ET on reverse l'argent au client.
+ * La vente garde son historique, avec le statut `refunded`.
+ *
+ * Permission : `sales.refund`.
+ */
+export async function refundSale(headers: Headers, saleId: string) {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "sales.refund" });
+
+    const [sale] = await db
+      .select({
+        id: sales.id,
+        branchId: sales.branchId,
+        customerId: sales.customerId,
+        paymentMethod: sales.paymentMethod,
+        totalMinor: sales.totalMinor,
+        discountMinor: sales.discountMinor,
+        status: sales.status,
+      })
+      .from(sales)
+      .where(and(eq(sales.id, saleId), eq(sales.orgId, orgId)))
+      .limit(1);
+    if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
+    if (sale.status !== "completed") {
+      throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être remboursée.");
+    }
+
+    // Restauration du stock.
+    const items = await db
+      .select({ productId: salesItems.productId, qty: salesItems.qty })
+      .from(salesItems)
+      .where(eq(salesItems.saleId, saleId));
+    const byProduct = new Map<string, number>();
+    for (const it of items) {
+      if (!it.productId) continue;
+      byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
+    }
+    for (const [productId, qty] of byProduct) {
+      await lockProduct(db, orgId, productId);
+      await db.insert(stockMovements).values({
+        id: uuidv7(),
+        orgId,
+        branchId: sale.branchId,
+        productId,
+        type: "return",
+        qtyDelta: qty,
+        reference: sale.id,
+        reason: "remboursement de vente",
+        createdById: userId,
+      });
+    }
+
+    // Statut remboursé.
+    await db
+      .update(sales)
+      .set({ status: "refunded", updatedAt: new Date() })
+      .where(eq(sales.id, saleId));
+
+    // Crédit client : on reverse le montant payé.
+    if (sale.paymentMethod === "credit" && sale.customerId) {
+      const paidMinor = Number(sale.totalMinor) - Number(sale.discountMinor);
+      await db
+        .update(customers)
+        .set(
+          { creditMinor: sql`GREATEST(${customers.creditMinor} - ${paidMinor}, 0)`, updatedAt: new Date() },
+        )
+        .where(eq(customers.id, sale.customerId));
+    }
+
+    return { ok: true, saleId, status: "refunded" as const };
+  });
 }

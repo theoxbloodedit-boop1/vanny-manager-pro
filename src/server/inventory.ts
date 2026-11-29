@@ -83,7 +83,7 @@ export const transferBody = z
  * RLS note: `stock_movements` rows are filtered by the tenant policy, so a
  * caller can never read another org's stock.
  */
-async function currentQty(
+export async function currentQty(
   db: TenantDb,
   orgId: string,
   branchId: string,
@@ -105,7 +105,7 @@ async function currentQty(
  * transactions. Held until COMMIT/ROLLBACK of the surrounding
  * `withTenantDb` transaction (ADR-0018 §4, risk 1).
  */
-async function lockProduct(db: TenantDb, orgId: string, productId: string): Promise<void> {
+export async function lockProduct(db: TenantDb, orgId: string, productId: string): Promise<void> {
   await db.execute(
     sql`select pg_advisory_xact_lock(hashtext('vanny-stock:' || ${orgId} || ':' || ${productId}))`,
   );

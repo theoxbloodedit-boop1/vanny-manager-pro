@@ -88,12 +88,30 @@ export const sales = pgTable(
     currency: currencyEnum("currency").notNull(),
     paymentMethod: text("payment_method").notNull().default("cash"),
     status: saleStatusEnum("status").notNull().default("completed"),
+    /**
+     * ADR-0025 — IDEMPOTENCE. A client-supplied key (UUID) that makes a sale
+     * replay-safe: re-submitting the same key returns the original sale instead
+     * of creating a duplicate. This is the defense against double-counting a
+     * sale when a device retries a request (offline queue flush, double tap,
+     * network retry). NULL for legacy/manual sales. Unique per (org, key).
+     */
+    idempotencyKey: text("idempotency_key"),
+    /**
+     * ADR-0025 — REMISE (discount) en minor units, appliquée sur le total de
+     * la vente avant encaissement. La remise est un montant négatif sur le
+     * total ; elle est stockée pour l'audit mais le montant payé est
+     * `totalMinor - discountMinor`. 0 = aucune remise.
+     */
+    discountMinor: bigint("discount_minor", { mode: "number" }).notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index("sales_org_idx").on(t.orgId, desc(t.createdAt)),
     index("sales_branch_idx").on(t.branchId, desc(t.createdAt)),
     index("sales_customer_idx").on(t.customerId),
+    /** Unique per (org, idempotencyKey) — the anti-duplicate-transaction guard. */
+    uniqueIndex("sales_org_idempotency_uq").on(t.orgId, t.idempotencyKey),
     tenantIsolationPolicy(t.orgId),
   ],
 ).enableRLS();

@@ -92,6 +92,13 @@
       "when": 1795724003000,
       "tag": "0013_sections_manquantes",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1795724004000,
+      "tag": "0014_sale_idempotency_discount",
+      "breakpoints": true
     }
   ]
 }
