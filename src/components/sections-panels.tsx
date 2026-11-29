@@ -111,6 +111,8 @@ export function ExpensePanel() {
       <div className="mt-4">
         {expenses.isLoading ? (
           <div className="flex justify-center py-4"><Spinner /></div>
+        ) : expenses.isError ? (
+          <EmptyState icon={Banknote} title="Accès refusé" hint={expenses.error instanceof Error ? expenses.error.message : "Vous n’avez pas le droit de consulter les dépenses."} />
         ) : (expenses.data?.length ?? 0) === 0 ? (
           <EmptyState icon={Banknote} title="Aucune dépense" />
         ) : (
@@ -187,6 +189,8 @@ export function SupplierPanel() {
       <div className="mt-4">
         {suppliers.isLoading ? (
           <div className="flex justify-center py-4"><Spinner /></div>
+        ) : suppliers.isError ? (
+          <EmptyState icon={Truck} title="Accès refusé" hint={suppliers.error instanceof Error ? suppliers.error.message : "Vous n’avez pas le droit de consulter les fournisseurs."} />
         ) : (suppliers.data?.length ?? 0) === 0 ? (
           <EmptyState icon={Truck} title="Aucun fournisseur" />
         ) : (
@@ -273,6 +277,8 @@ export function SyncPanel() {
       <div className="mt-4">
         {devices.isLoading ? (
           <div className="flex justify-center py-4"><Spinner /></div>
+        ) : devices.isError ? (
+          <EmptyState icon={Smartphone} title="Accès refusé" hint={devices.error instanceof Error ? devices.error.message : "Vous n’avez pas le droit de consulter les appareils."} />
         ) : (devices.data?.length ?? 0) === 0 ? (
           <EmptyState icon={Smartphone} title="Aucun appareil" hint="Autorisez un appareil pour la synchronisation." />
         ) : (
@@ -326,6 +332,8 @@ export function ActivityPanel() {
     <Card title="Journal d'activité" subtitle="Traçabilité des actions métier (append-only)." icon={ScrollText}>
       {activity.isLoading ? (
         <div className="flex justify-center py-4"><Spinner /></div>
+      ) : activity.isError ? (
+        <EmptyState icon={ScrollText} title="Accès refusé" hint={activity.error instanceof Error ? activity.error.message : "Vous n’avez pas le droit de consulter le journal d’activité."} />
       ) : (activity.data?.length ?? 0) === 0 ? (
         <EmptyState icon={ScrollText} title="Aucune activité" hint="Les actions métier sont enregistrées ici." />
       ) : (

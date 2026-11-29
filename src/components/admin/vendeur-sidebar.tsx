@@ -31,14 +31,23 @@ interface NavItem {
   id: VendeurSection;
   label: string;
   icon: LucideIcon;
+  /** Required permission(s); entry visible only if the user holds one of them. */
+  perm?: string[];
 }
 
 const NAV: NavItem[] = [
   { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
   { id: "ventes", label: "Mes ventes", icon: Receipt },
   { id: "clients", label: "Clients", icon: Users },
-  { id: "catalogue", label: "Catalogue", icon: Package },
+  // Catalogue is read-only and gated on products.view: a cashier (who can sell
+  // but not browse the catalogue) must not see this section.
+  { id: "catalogue", label: "Catalogue", icon: Package, perm: ["products.view"] },
 ];
+
+function canSee(item: NavItem, permissions: string[]): boolean {
+  if (!item.perm || item.perm.length === 0) return true;
+  return item.perm.some((p) => permissions.includes(p));
+}
 
 export function VendeurSidebar({
   section,
@@ -47,6 +56,7 @@ export function VendeurSidebar({
   logoUrl,
   userName,
   onSignOut,
+  permissions,
 }: {
   section: VendeurSection;
   onNavigate: (s: VendeurSection) => void;
@@ -54,6 +64,7 @@ export function VendeurSidebar({
   logoUrl: string | null;
   userName: string;
   onSignOut: () => void;
+  permissions: string[];
 }) {
   return (
     <aside className="hidden h-screen w-full flex-col border-r border-border bg-background lg:flex lg:w-64 lg:shrink-0">
@@ -84,7 +95,7 @@ export function VendeurSidebar({
           <Store className="size-4.5 shrink-0" aria-hidden />
           <span>Point de vente</span>
         </Link>
-        {NAV.map((item) => {
+        {NAV.filter((item) => canSee(item, permissions)).map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
           return (
@@ -135,13 +146,15 @@ export function VendeurSidebar({
 export function VendeurMobileNav({
   section,
   onNavigate,
+  permissions,
 }: {
   section: VendeurSection;
   onNavigate: (s: VendeurSection) => void;
+  permissions: string[];
 }) {
   return (
     <div className="flex gap-1 overflow-x-auto border-b border-border bg-background p-2 lg:hidden">
-      {NAV.map((item) => {
+      {NAV.filter((item) => canSee(item, permissions)).map((item) => {
         const Icon = item.icon;
         const active = section === item.id;
         return (

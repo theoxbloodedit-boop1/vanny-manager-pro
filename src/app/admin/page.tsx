@@ -236,7 +236,7 @@ export default function AdminPage() {
   });
   const products = useQuery({
     queryKey: ["products-count"],
-    queryFn: () => get<{ total: number }>("/api/products?includeInactive=1"),
+    queryFn: () => get<{ total: number }[]>("/api/products?includeInactive=1"),
     enabled: !!me.data?.organization,
   });
 
@@ -335,10 +335,18 @@ export default function AdminPage() {
   if (!me.data.authenticated || !me.data.organization) return null;
 
   const org = me.data.organization;
-  const myRole = me.data.role ?? "member";
-  const canManage = myRole === "owner" || myRole === "admin" || myRole === "manager";
-  const canSeeInvites = myRole === "owner" || myRole === "admin";
-  const canTheme = myRole === "owner";
+  // Gate UI on the server's effective permission set (not role names) so a
+  // manager — who holds no members.*/branches.manage/categories.manage right —
+  // never sees action controls it cannot use.
+  const perms = me.data.permissions ?? [];
+  const canManageMembers = perms.includes("members.manage");
+  const canInvite = perms.includes("members.invite");
+  const canManageBranches = perms.includes("branches.manage");
+  const canManageCategories = perms.includes("categories.manage");
+  const canEditCatalog = perms.includes("products.create");
+  const canEditStock = perms.includes("inventory.adjust");
+  const canSeeInvites = canInvite;
+  const canTheme = perms.includes("org.settings.manage");
   const pendingCount = (orgInvites.data ?? []).filter((i) => i.status === "pending").length;
 
   async function setTheme(themeId: string | null) {
@@ -369,6 +377,7 @@ export default function AdminPage() {
         brandName={brandName}
         logoUrl={brandLogo}
         userName={me.data.user?.name ?? "?"}
+        permissions={me.data.permissions ?? []}
         onSignOut={async () => {
           await signOut();
           router.replace("/auth");
@@ -377,7 +386,7 @@ export default function AdminPage() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile nav */}
-        <AdminMobileNav section={section} onNavigate={setSection} />
+        <AdminMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
 
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
           {/* ADR-0022: multi-activité — switch the active business in one tap. */}
@@ -413,7 +422,7 @@ export default function AdminPage() {
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <Stat label="Membres" value={members.data?.length ?? "—"} icon={Users} />
                 <Stat label="Succursales" value={branches.data?.length ?? "—"} icon={Store} tone="neutral" />
-                <Stat label="Produits" value={products.data?.total ?? "—"} icon={Package} tone="neutral" />
+                <Stat label="Produits" value={products.data?.length ?? "—"} icon={Package} tone="neutral" />
                 <Stat
                   label="Invitations"
                   value={canSeeInvites ? pendingCount : "—"}
@@ -507,8 +516,8 @@ export default function AdminPage() {
                   Catégories, produits et services — prix USD et CDF indépendants.
                 </p>
               </div>
-              {canManage && <CategoryManager canEdit />}
-              <CatalogPanel canEdit={myRole === "owner" || myRole === "admin"} />
+              {canManageCategories && <CategoryManager canEdit />}
+              <CatalogPanel canEdit={canEditCatalog} />
             </div>
           )}
 
@@ -521,14 +530,7 @@ export default function AdminPage() {
                   Positions par succursale, mouvements et transferts.
                 </p>
               </div>
-              <StockPanel
-                canEdit={
-                  myRole === "owner" ||
-                  myRole === "admin" ||
-                  myRole === "manager" ||
-                  myRole === "stock_manager"
-                }
-              />
+              <StockPanel canEdit={canEditStock} />
             </div>
           )}
 
@@ -541,7 +543,7 @@ export default function AdminPage() {
                   Membres, rôles et invitations.
                 </p>
               </div>
-              {canManage && (
+              {canManageMembers && (
                 <Card title="Membres" subtitle="Les rôles s'appliquent immédiatement, sans reconnexion." icon={Users}>
                   {members.isLoading ? (
                     <div className="flex justify-center py-4"><Spinner /></div>
@@ -566,7 +568,7 @@ export default function AdminPage() {
                           <select
                             aria-label={`Rôle de ${m.user.name}`}
                             value={m.role.split(",")[0]}
-                            disabled={myRole !== "owner" && myRole !== "admin"}
+                            disabled={!canManageMembers}
                             onChange={(e) =>
                               run("role", () =>
                                 post("/api/members/role", {
@@ -591,7 +593,7 @@ export default function AdminPage() {
                 </Card>
               )}
 
-              {canManage && (
+              {canInvite && (
                 <Card title="Inviter une personne" subtitle="L'invité reçoit le lien d'invitation — pas besoin de vérifier son email." icon={MailPlus}>
                   <div className="space-y-3">
                     <Field label="Email de l'invité">
@@ -762,7 +764,7 @@ export default function AdminPage() {
                               <p className="tabular-nums text-xs text-muted-foreground">{b.phone}</p>
                             ) : null}
                           </div>
-                          {canManage && (
+                          {canManageBranches && (
                             <div className="flex shrink-0 items-center gap-2">
                               <Button
                                 variant="outline"
@@ -802,8 +804,8 @@ export default function AdminPage() {
                       ))}
                     </ul>
                   )}
-                  {canManage && <ApiErrorText error={errors["delete-branch"]} />}
-                  {canManage && editBranch && (
+                  {canManageBranches && <ApiErrorText error={errors["delete-branch"]} />}
+                  {canManageBranches && editBranch && (
                     <div className="rounded-control border border-primary/30 bg-surface-inset p-3">
                       <p className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
                         Modifier « {editBranch.name} »
@@ -837,7 +839,7 @@ export default function AdminPage() {
                       <ApiErrorText error={errors["branch-edit"]} />
                     </div>
                   )}
-                  {canManage && (
+                  {canManageBranches && (
                     <div className="grid gap-3 rounded-control bg-surface p-3 sm:grid-cols-[1fr_auto]">
                       <div className="space-y-2">
                         <Input value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="Nom de la nouvelle succursale" />
@@ -863,7 +865,7 @@ export default function AdminPage() {
                 </div>
               </Card>
 
-              {canManage && (
+              {canManageBranches && (
                 <Card title="Accès aux succursales" subtitle="Un membre ne travaille que dans les succursales qui lui sont assignées." icon={KeyRound}>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <Field label="Membre">

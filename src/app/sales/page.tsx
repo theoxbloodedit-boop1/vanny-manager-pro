@@ -55,7 +55,7 @@ interface Product {
   priceUsdMinor?: number | null;
   priceCdfMinor?: number | null;
   totalStock?: number | null;
-  imageUrl?: string | null;
+  hasImage?: boolean;
 }
 interface Customer {
   id: string;
@@ -503,9 +503,9 @@ export default function SalesPage() {
                   {products.data?.map((p) => (
                     <li key={p.id} className="flex items-center justify-between gap-2 rounded-control bg-surface-inset p-2">
                       <div className="flex min-w-0 items-center gap-2">
-                        {p.imageUrl ? (
+                        {p.hasImage ? (
                           // eslint-disable-next-line @next/next/no-img-element
-                          <img src={p.imageUrl} alt="" className="size-9 shrink-0 rounded-control object-cover" />
+                          <img src={`/api/products/${p.id}/image`} alt="" className="size-9 shrink-0 rounded-control object-cover" />
                         ) : (
                           <span className="flex size-9 shrink-0 items-center justify-center rounded-control bg-primary-soft text-primary">
                             <Package className="size-4" />
@@ -545,9 +545,9 @@ export default function SalesPage() {
                     <li key={c.productId} className="flex items-center gap-2">
                       {(() => {
                         const prod = products.data?.find((x) => x.id === c.productId);
-                        return prod?.imageUrl ? (
+                        return prod?.hasImage ? (
                           // eslint-disable-next-line @next/next/no-img-element
-                          <img src={prod.imageUrl} alt="" className="size-9 shrink-0 rounded-control object-cover" />
+                          <img src={`/api/products/${prod.id}/image`} alt="" className="size-9 shrink-0 rounded-control object-cover" />
                         ) : (
                           <span className="flex size-9 shrink-0 items-center justify-center rounded-control bg-primary-soft text-primary">
                             <Package className="size-4" />

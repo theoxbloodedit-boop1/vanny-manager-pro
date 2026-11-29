@@ -4,17 +4,27 @@
  * Phase 2 (ADR-0018) — Catalog panel: products with independent USD/CDF
  * prices, low-stock threshold, unaccent search, and categories.
  *
+ * CRM (ADR-0024) — MARGE / BÉNÉFICE AUTOMATIQUE:
+ *  - Prix d'achat (cost) + prix de vente (price) → bénéfice unitaire et
+ *    taux de marge calculés, affichés en liste et en temps réel dans le form.
+ *  - La marge est DÉRIVÉE (computeMargin), jamais stockée.
+ *  - Ajout direct du produit (la catégorie reste facultative — on peut
+ *    créer un produit sans catégorie, sans passer par le gestionnaire).
+ *  - Édition complète d'un produit (prix, coût, catégorie, seuil…).
+ *
  * Pedagogy (ADR-0004 / D8): a product with stock history is DEACTIVATED, not
  * erased; the delete button surfaces the server's 409 message. Deactivated
  * products stay visible (muted) and can be re-activated.
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Calculator,
   ImagePlus,
   Package,
   PackagePlus,
+  Pencil,
   Search,
   Trash2,
   X,
@@ -30,8 +40,13 @@ import {
   Select,
   Spinner,
 } from "@/components/ui";
-import { deleteJson, getJson, postJson } from "@/lib/http-client";
-import { formatMinor, toMinor } from "@/lib/money";
+import { deleteJson, getJson, patchJson, postJson } from "@/lib/http-client";
+import {
+  computeMargin,
+  formatMinor,
+  toMinor,
+  type Currency,
+} from "@/lib/money";
 
 interface Category {
   id: string;
@@ -52,9 +67,18 @@ interface Product {
   taxFree: boolean;
   categoryId: string | null;
   categoryName: string | null;
-  imageUrl: string | null;
+  // ADR: the list returns a lightweight flag — the image is fetched on demand
+  // from /api/products/[id]/image (the base64 is never shipped in the list).
+  hasImage: boolean;
   priceUsdMinor: number | null;
   priceCdfMinor: number | null;
+  // CRM — cost basis + derived margin (added ADR-0024).
+  costUsdMinor: number | null;
+  costCdfMinor: number | null;
+  marginUsdMinor: number | null;
+  marginCdfMinor: number | null;
+  marginPctUsd: number | null;
+  marginPctCdf: number | null;
   totalStock: number | null;
   lowStock: boolean;
 }
@@ -89,6 +113,8 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
   }
 
   const [open, setOpen] = useState(false);
+  // ADR-0024: edit mode — null = creating, a product = editing it.
+  const [editId, setEditId] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | undefined>();
   const [error, setError] = useState("");
   const [name, setName] = useState("");
@@ -105,6 +131,67 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
   // ADR-0022: product photo (data URL, built from the picked file).
   const [imageData, setImageData] = useState("");
 
+  function resetForm() {
+    setName("");
+    setCategory("");
+    setKind("product");
+    setUnit("pièce");
+    setSku("");
+    setPriceUsd("");
+    setPriceCdf("");
+    setThreshold("");
+    setTaxFree(false);
+    setCostUsd("");
+    setCostCdf("");
+    setImageData("");
+    setError("");
+  }
+
+  function openCreate() {
+    resetForm();
+    setEditId(null);
+    setOpen(true);
+  }
+
+  function openEdit(p: Product) {
+    resetForm();
+    setEditId(p.id);
+    setName(p.name);
+    setCategory(p.categoryId ?? "");
+    setKind(p.kind);
+    setUnit(p.unit);
+    setSku(p.sku ?? "");
+    setPriceUsd(p.priceUsdMinor != null ? String(p.priceUsdMinor / 100) : "");
+    setPriceCdf(p.priceCdfMinor != null ? String(p.priceCdfMinor) : "");
+    setThreshold(p.lowStockThreshold != null ? String(p.lowStockThreshold) : "");
+    setTaxFree(p.taxFree);
+    setCostUsd(p.costUsdMinor != null ? String(p.costUsdMinor / 100) : "");
+    setCostCdf(p.costCdfMinor != null ? String(p.costCdfMinor) : "");
+    setOpen(true);
+  }
+
+  // CRM — live margin preview from the form state. Integer minor math via
+  // computeMargin; toMinor throws on unparseable input, caught below.
+  const liveMargin = useMemo(() => {
+    function calc(
+      currency: Currency,
+      priceStr: string,
+      costStr: string,
+    ) {
+      try {
+        const price = priceStr.trim() ? toMinor(Number(priceStr), currency) : null;
+        const cost = costStr.trim() ? toMinor(Number(costStr), currency) : null;
+        return computeMargin(cost, price);
+      } catch {
+        return { profitMinor: 0, marginPct: null as number | null };
+      }
+    }
+    return {
+      usd: calc("USD", priceUsd, costUsd),
+      cdf: calc("CDF", priceCdf, costCdf),
+    };
+  }, [priceUsd, costUsd, priceCdf, costCdf]);
+
   async function run(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
     setError("");
@@ -118,39 +205,63 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
     }
   }
 
+  function buildPrices(isEdit: boolean): { USD?: number | null; CDF?: number | null } {
+    const prices: { USD?: number | null; CDF?: number | null } = {};
+    if (priceUsd.trim()) {
+      prices.USD = toMinor(Number(priceUsd), "USD");
+    } else if (isEdit) {
+      // Edit mode: an emptied price field clears that currency's price.
+      prices.USD = null;
+    }
+    if (priceCdf.trim()) {
+      prices.CDF = toMinor(Number(priceCdf), "CDF");
+    } else if (isEdit) {
+      prices.CDF = null;
+    }
+    return prices;
+  }
+
+  function buildBody(isEdit: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      name: name.trim(),
+      categoryId: category || null,
+      kind,
+      unit: unit.trim() || "pièce",
+      taxFree,
+      prices: buildPrices(isEdit),
+    };
+    if (sku.trim()) body.sku = sku.trim();
+    else if (isEdit) body.sku = null;
+    if (threshold.trim()) body.lowStockThreshold = Number(threshold);
+    else if (isEdit) body.lowStockThreshold = null;
+    if (costUsd.trim()) body.costUsdMinor = toMinor(Number(costUsd), "USD");
+    else if (isEdit) body.costUsdMinor = null;
+    if (costCdf.trim()) body.costCdfMinor = toMinor(Number(costCdf), "CDF");
+    else if (isEdit) body.costCdfMinor = null;
+    if (imageData) body.imageUrl = imageData;
+    return body;
+  }
+
   async function create() {
-    const prices: { USD?: number; CDF?: number } = {};
-    if (priceUsd.trim()) prices.USD = toMinor(Number(priceUsd), "USD");
-    if (priceCdf.trim()) prices.CDF = toMinor(Number(priceCdf), "CDF");
+    const prices = buildPrices(false);
     await run("create", async () => {
       if (!prices.USD && !prices.CDF)
         throw new Error("Indiquez au moins un prix (USD ou CDF).");
-      const body: Record<string, unknown> = {
-        name: name.trim(),
-        categoryId: category || null,
-        kind,
-        unit: unit.trim() || "pièce",
-        taxFree,
-        prices,
-      };
-      if (sku.trim()) body.sku = sku.trim();
-      if (threshold.trim()) body.lowStockThreshold = Number(threshold);
-      if (costUsd.trim()) body.costUsdMinor = toMinor(Number(costUsd), "USD");
-      if (costCdf.trim()) body.costCdfMinor = toMinor(Number(costCdf), "CDF");
-      if (imageData) body.imageUrl = imageData;
-      await postJson("/api/products", body);
-      setName("");
-      setCategory("");
-      setKind("product");
-      setUnit("pièce");
-      setSku("");
-      setPriceUsd("");
-      setPriceCdf("");
-      setThreshold("");
-      setTaxFree(false);
-      setCostUsd("");
-      setCostCdf("");
-      setImageData("");
+      await postJson("/api/products", buildBody(false));
+      resetForm();
+      setOpen(false);
+    });
+  }
+
+  async function saveEdit() {
+    if (!editId) return;
+    const prices = buildPrices(true);
+    await run("edit-" + editId, async () => {
+      if (!prices.USD && !prices.CDF)
+        throw new Error("Indiquez au moins un prix (USD ou CDF).");
+      await patchJson(`/api/products/${editId}`, buildBody(true));
+      resetForm();
+      setEditId(null);
       setOpen(false);
     });
   }
@@ -172,10 +283,12 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
     await run(`del-${p.id}`, () => deleteJson(`/api/products/${p.id}`));
   }
 
+  const editing = products.data?.find((p) => p.id === editId) ?? null;
+
   return (
     <Card
       title="Catalogue"
-      subtitle="Produits et services — prix USD et CDF indépendants, aucune conversion."
+      subtitle="Produits et services — prix USD/CDF indépendants, coût et marge calculés automatiquement."
       icon={Package}
     >
       <div className="space-y-4">
@@ -194,22 +307,32 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
             <Button
               variant={open ? "outline" : "primary"}
               className="min-h-10"
-              onClick={() => setOpen((o) => !o)}
+              onClick={() => (open ? setOpen(false) : openCreate())}
             >
               {open ? <X className="size-4" /> : <PackagePlus className="size-4" />}
-              <span className="hidden sm:inline">Nouveau produit</span>
+              <span className="hidden sm:inline">
+                {open && !editId ? "Annuler" : "Ajouter un produit"}
+              </span>
             </Button>
           )}
         </div>
 
-        {/* Create form */}
+        {/* Create / Edit form */}
         {open && canEdit && (
           <div className="space-y-3 rounded-card border border-border bg-surface p-3">
+            <h3 className="text-sm font-bold">
+              {editId ? "Modifier le produit" : "Nouveau produit"}
+              {editId && editing && (
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  · {editing.name}
+                </span>
+              )}
+            </h3>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Nom">
                 <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Huile 1L" />
               </Field>
-              <Field label="Catégorie">
+              <Field label="Catégorie (facultative)">
                 <Select value={category} onChange={(e) => setCategory(e.target.value)}>
                   <option value="">— aucune —</option>
                   {(categories.data ?? []).map((c) => (
@@ -238,19 +361,42 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
                   placeholder="ex. 5"
                 />
               </Field>
-              <Field label="Prix USD">
+              <Field label="Prix de vente USD">
                 <Input type="number" min={0} step="0.01" value={priceUsd} onChange={(e) => setPriceUsd(e.target.value)} placeholder="2.50" />
               </Field>
-              <Field label="Prix CDF">
+              <Field label="Prix de vente CDF">
                 <Input type="number" min={0} step="1" value={priceCdf} onChange={(e) => setPriceCdf(e.target.value)} placeholder="5000" />
               </Field>
-              <Field label="Coût USD (interne, optionnel)">
+              <Field label="Prix d'achat USD (optionnel)">
                 <Input type="number" min={0} step="0.01" value={costUsd} onChange={(e) => setCostUsd(e.target.value)} placeholder="1.80" />
               </Field>
-              <Field label="Coût CDF (interne, optionnel)">
+              <Field label="Prix d'achat CDF (optionnel)">
                 <Input type="number" min={0} step="1" value={costCdf} onChange={(e) => setCostCdf(e.target.value)} placeholder="4500" />
               </Field>
             </div>
+
+            {/* CRM — live margin / profit preview */}
+            <div className="rounded-control bg-surface-inset p-2.5">
+              <span className="flex items-center gap-1.5 text-sm font-semibold">
+                <Calculator className="size-4" /> Bénéfice et marge (calcul automatique)
+              </span>
+              <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2">
+                <MarginCell
+                  currency="USD"
+                  profitMinor={liveMargin.usd.profitMinor}
+                  marginPct={liveMargin.usd.marginPct}
+                />
+                <MarginCell
+                  currency="CDF"
+                  profitMinor={liveMargin.cdf.profitMinor}
+                  marginPct={liveMargin.cdf.marginPct}
+                />
+              </div>
+              <p className="mt-1.5 text-xs text-muted-foreground">
+                Taux de marge = bénéfice ÷ prix de vente. La marge est calculée, jamais stockée.
+              </p>
+            </div>
+
             <label className="flex items-center gap-2 rounded-control bg-surface-inset p-2.5">
               <input
                 type="checkbox"
@@ -313,10 +459,25 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
 
             <ApiErrorText error={error} />
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setOpen(false)}>Annuler</Button>
-              <Button onClick={create} disabled={busy === "create" || !name.trim()}>
-                {busy === "create" ? <Spinner /> : "Créer le produit"}
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  resetForm();
+                  setEditId(null);
+                  setOpen(false);
+                }}
+              >
+                Annuler
               </Button>
+              {editId ? (
+                <Button onClick={saveEdit} disabled={busy !== undefined || !name.trim()}>
+                  {busy === "edit-" + editId ? <Spinner /> : "Enregistrer"}
+                </Button>
+              ) : (
+                <Button onClick={create} disabled={busy === "create" || !name.trim()}>
+                  {busy === "create" ? <Spinner /> : "Créer le produit"}
+                </Button>
+              )}
             </div>
           </div>
         )}
@@ -326,11 +487,17 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
           <div className="flex justify-center py-6">
             <Spinner />
           </div>
+        ) : products.isError ? (
+          <EmptyState
+            icon={Package}
+            title="Accès refusé"
+            hint={products.error instanceof Error ? products.error.message : "Vous n’avez pas le droit de consulter ce catalogue."}
+          />
         ) : (products.data?.length ?? 0) === 0 ? (
           <EmptyState
             icon={Package}
             title="Aucun produit"
-            hint="Créez votre premier produit pour commencer."
+            hint="Ajoutez votre premier produit (la catégorie est facultative)."
           />
         ) : (
           <ul className="divide-y divide-border">
@@ -342,10 +509,10 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
                 }`}
               >
                 <div className="flex min-w-0 items-center gap-3">
-                  {p.imageUrl ? (
+                  {p.hasImage ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
-                      src={p.imageUrl}
+                      src={`/api/products/${p.id}/image`}
                       alt=""
                       className="size-11 shrink-0 rounded-control object-cover"
                     />
@@ -383,14 +550,38 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
+                  {/* CRM — price / cost / margin block */}
                   <div className="text-right text-sm tabular-nums">
                     <p>{p.priceUsdMinor != null ? formatMinor(p.priceUsdMinor, "USD") : "—"}</p>
                     <p className="text-muted-foreground">
                       {p.priceCdfMinor != null ? formatMinor(p.priceCdfMinor, "CDF") : "—"}
                     </p>
                   </div>
+                  {(p.costUsdMinor != null || p.costCdfMinor != null) && (
+                    <div className="hidden text-right text-xs tabular-nums text-muted-foreground sm:block">
+                      <p>
+                        achat{" "}
+                        {p.costUsdMinor != null ? formatMinor(p.costUsdMinor, "USD") : "—"}
+                      </p>
+                      <p className="font-semibold text-foreground">
+                        {p.marginPctUsd != null
+                          ? `+${p.marginPctUsd} %`
+                          : p.marginPctCdf != null
+                            ? `+${p.marginPctCdf} %`
+                            : "—"}
+                      </p>
+                    </div>
+                  )}
                   {canEdit && (
                     <div className="flex gap-1">
+                      <Button
+                        variant="ghost"
+                        className="min-h-10 px-2 text-xs"
+                        onClick={() => openEdit(p)}
+                      >
+                        <Pencil className="size-3.5" />
+                        Modifier
+                      </Button>
                       <Button
                         variant="ghost"
                         className="min-h-10 px-2 text-xs"
@@ -415,5 +606,33 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
         )}
       </div>
     </Card>
+  );
+}
+
+/** CRM — one live margin/profit cell for the create/edit preview. */
+function MarginCell({
+  currency,
+  profitMinor,
+  marginPct,
+}: {
+  currency: Currency;
+  profitMinor: number;
+  marginPct: number | null;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2 rounded-control bg-surface px-2.5 py-1.5">
+      <span className="text-muted-foreground">{currency === "USD" ? "USD" : "CDF"}</span>
+      <span className="tabular-nums">
+        <span className="font-semibold text-foreground">
+          {profitMinor > 0 ? formatMinor(profitMinor, currency) : "—"}
+        </span>
+        {marginPct != null && (
+          <span className="ml-2 text-muted-foreground">
+            {marginPct >= 0 ? "+" : ""}
+            {marginPct} %
+          </span>
+        )}
+      </span>
+    </div>
   );
 }

@@ -84,3 +84,41 @@ export function formatMinor(
     maximumFractionDigits: CURRENCY_EXPONENTS[currency],
   }).format(fromMinor(minor, currency));
 }
+
+/**
+ * MARGE / BÉNÉFICE — the single source of truth for per-unit profit math.
+ *
+ * CRM rule (ADR pricing): margin is DERIVED, never stored. Given the cost
+ * basis (prix d'achat) and the selling price (prix de vente) in minor units:
+ *   - profitMinor = priceMinor - costMinor  (bénéfice unitaire)
+ *   - marginPct  = profit / price * 100     (taux de marge, % du prix de vente)
+ *
+ * Margin rate is expressed on the SELLING price (classic retail convention).
+ * Returns marginPct = null when a price or cost is missing, or when the
+ * price is not positive — never a fabricated number. All arithmetic stays in
+ * integer minor units (ADR-0005): no floats, no rounding of stored amounts.
+ */
+export interface Margin {
+  /** Bénéfice unitaire en minor units (prix - coût). 0 si coût inconnu. */
+  profitMinor: number;
+  /** Taux de marge en % du prix de vente, 1 décimale. null si non calculable. */
+  marginPct: number | null;
+}
+
+export function computeMargin(
+  costMinor: number | null | undefined,
+  priceMinor: number | null | undefined,
+): Margin {
+  if (priceMinor == null || priceMinor <= 0) {
+    return { profitMinor: 0, marginPct: null };
+  }
+  if (costMinor == null) {
+    // Price known, cost unknown: we cannot claim a profit figure, only that
+    // the price is positive. marginPct stays null (no fabricated margin).
+    return { profitMinor: 0, marginPct: null };
+  }
+  const profitMinor = priceMinor - costMinor;
+  // Integer math: margin% = profit / price * 100, rounded to 1 decimal.
+  const marginPct = Math.round((profitMinor * 1000) / priceMinor) / 10;
+  return { profitMinor, marginPct };
+}

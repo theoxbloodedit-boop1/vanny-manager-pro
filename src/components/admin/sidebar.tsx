@@ -43,21 +43,35 @@ interface NavItem {
   id: AdminSection;
   label: string;
   icon: LucideIcon;
+  /**
+   * Required business permission(s) to see this nav entry. An empty/absent
+   * list means always visible (e.g. the overview). A user sees the entry when
+   * they hold ANY of the listed permissions. This keeps the navigation in
+   * step with the server-side RBAC (`authorize`) so roles never land on a
+   * section they cannot use.
+   */
+  perm?: string[];
 }
 
 const NAV: NavItem[] = [
   { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
-  { id: "catalog", label: "Catalogue", icon: Package },
-  { id: "stock", label: "Stock", icon: Boxes },
-  { id: "vault", label: "Coffre-fort", icon: Banknote },
-  { id: "expenses", label: "Dépenses", icon: Banknote },
-  { id: "suppliers", label: "Fournisseurs", icon: Truck },
-  { id: "sync", label: "Synchronisation", icon: Smartphone },
-  { id: "activity", label: "Activité", icon: ScrollText },
-  { id: "team", label: "Équipe", icon: Users },
-  { id: "branches", label: "Succursales", icon: Store },
-  { id: "branding", label: "Identité", icon: Palette },
+  { id: "catalog", label: "Catalogue", icon: Package, perm: ["products.view"] },
+  { id: "stock", label: "Stock", icon: Boxes, perm: ["inventory.view"] },
+  { id: "vault", label: "Coffre-fort", icon: Banknote, perm: ["vault.view"] },
+  { id: "expenses", label: "Dépenses", icon: Banknote, perm: ["expenses.view"] },
+  { id: "suppliers", label: "Fournisseurs", icon: Truck, perm: ["suppliers.view"] },
+  { id: "sync", label: "Synchronisation", icon: Smartphone, perm: ["audit.view"] },
+  { id: "activity", label: "Activité", icon: ScrollText, perm: ["audit.view"] },
+  { id: "team", label: "Équipe", icon: Users, perm: ["members.invite", "members.manage"] },
+  { id: "branches", label: "Succursales", icon: Store, perm: ["branches.manage"] },
+  { id: "branding", label: "Identité", icon: Palette, perm: ["org.settings.manage"] },
 ];
+
+/** True if the user's permission set grants at least one required permission. */
+function canSee(item: NavItem, permissions: string[]): boolean {
+  if (!item.perm || item.perm.length === 0) return true;
+  return item.perm.some((p) => permissions.includes(p));
+}
 
 export function AdminSidebar({
   section,
@@ -66,6 +80,7 @@ export function AdminSidebar({
   logoUrl,
   userName,
   onSignOut,
+  permissions,
 }: {
   section: AdminSection;
   onNavigate: (s: AdminSection) => void;
@@ -73,6 +88,7 @@ export function AdminSidebar({
   logoUrl: string | null;
   userName: string;
   onSignOut: () => void;
+  permissions: string[];
 }) {
   return (
     <aside className="hidden h-screen w-full flex-col border-r border-border bg-background lg:flex lg:w-64 lg:shrink-0">
@@ -96,14 +112,16 @@ export function AdminSidebar({
 
       {/* Nav */}
       <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-        <Link
-          href="/sales"
-          className="flex w-full items-center gap-3 rounded-control bg-primary-soft px-3 py-2.5 text-sm font-bold text-primary transition-colors hover:bg-primary"
-        >
-          <Receipt className="size-4.5 shrink-0" aria-hidden />
-          <span>Point de vente</span>
-        </Link>
-        {NAV.map((item) => {
+        {permissions.includes("sales.create") && (
+          <Link
+            href="/sales"
+            className="flex w-full items-center gap-3 rounded-control bg-primary-soft px-3 py-2.5 text-sm font-bold text-primary transition-colors hover:bg-primary"
+          >
+            <Receipt className="size-4.5 shrink-0" aria-hidden />
+            <span>Point de vente</span>
+          </Link>
+        )}
+        {NAV.filter((item) => canSee(item, permissions)).map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
           return (
@@ -154,13 +172,15 @@ export function AdminSidebar({
 export function AdminMobileNav({
   section,
   onNavigate,
+  permissions,
 }: {
   section: AdminSection;
   onNavigate: (s: AdminSection) => void;
+  permissions: string[];
 }) {
   return (
     <div className="flex gap-1 overflow-x-auto border-b border-border bg-background p-2 lg:hidden">
-      {NAV.map((item) => {
+      {NAV.filter((item) => canSee(item, permissions)).map((item) => {
         const Icon = item.icon;
         const active = section === item.id;
         return (

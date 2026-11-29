@@ -52,6 +52,7 @@ interface Me {
     themeId?: string | null;
   } | null;
   role?: string | null;
+  permissions?: string[];
 }
 interface SaleRow {
   id: string;
@@ -174,6 +175,7 @@ export default function VendeurPage() {
         brandName={brandName}
         logoUrl={brandLogo}
         userName={userName}
+        permissions={me.data.permissions ?? []}
         onSignOut={() => signOut().then(() => router.replace("/auth"))}
       />
       <div className="flex min-w-0 flex-1 flex-col">
@@ -187,7 +189,9 @@ export default function VendeurPage() {
                   ? "Mes ventes"
                   : section === "clients"
                     ? "Clients"
-                    : "Catalogue"}
+                    : (me.data.permissions ?? []).includes("products.view")
+                      ? "Catalogue"
+                      : "Tableau de bord vendeur"}
             </h1>
           </div>
           <Button
@@ -198,7 +202,7 @@ export default function VendeurPage() {
             <Store className="size-4" /> Point de vente
           </Button>
         </header>
-        <VendeurMobileNav section={section} onNavigate={setSection} />
+        <VendeurMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
           {/* ============ SECTION : VUE D'ENSEMBLE ============ */}
           {section === "overview" && (
@@ -333,7 +337,7 @@ export default function VendeurPage() {
           )}
 
           {/* ============ SECTION : CATALOGUE ============ */}
-          {section === "catalogue" && (
+          {section === "catalogue" && (me.data.permissions ?? []).includes("products.view") && (
             <Reveal>
               <Card title="Catalogue" subtitle="Produits disponibles à la vente (lecture)." icon={Package}>
                 {products.isLoading ? (

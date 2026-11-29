@@ -22,6 +22,7 @@ import {
   stockMovements,
 } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
+import { computeMargin } from "../lib/money";
 import { ApiError } from "./errors";
 import { validateImageDataUrl } from "./images";
 import { requireActiveOrg } from "./members";
@@ -263,7 +264,17 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
         isActive: products.isActive,
         lowStockThreshold: products.lowStockThreshold,
         taxFree: products.taxFree,
-        imageUrl: products.imageUrl,
+        // CRM: the cost basis (prix d'achat) ships with the list so the UI
+        // can derive profit/margin — margin is NEVER stored, always derived
+        // (see computeMargin). Internal, not customer-facing.
+        costUsdMinor: products.costUsdMinor,
+        costCdfMinor: products.costCdfMinor,
+        // ADR: do NOT ship the full base64 image in the list response — a
+        // single 1 MB photo would bloat the whole payload and fail at the edge
+        // (this was the root cause of the "Sac Hermes" invisible-catalogue
+        // bug). The list only carries a lightweight hasImage flag; the image
+        // itself is served by /api/products/[id]/image.
+        hasImage: sql<boolean>`${products.imageUrl} is not null`,
         categoryId: products.categoryId,
         categoryName: sql<string>`${categories.name}`,
       })
@@ -299,10 +310,54 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
         ...p,
         priceUsdMinor: prices.USD ?? null,
         priceCdfMinor: prices.CDF ?? null,
+        costUsdMinor: p.costUsdMinor ?? null,
+        costCdfMinor: p.costCdfMinor ?? null,
+        // CRM — derived margin/profit per currency (never stored).
+        marginUsdMinor: computeMargin(p.costUsdMinor ?? null, prices.USD ?? null).profitMinor,
+        marginCdfMinor: computeMargin(p.costCdfMinor ?? null, prices.CDF ?? null).profitMinor,
+        marginPctUsd: computeMargin(p.costUsdMinor ?? null, prices.USD ?? null).marginPct,
+        marginPctCdf: computeMargin(p.costCdfMinor ?? null, prices.CDF ?? null).marginPct,
         totalStock,
         lowStock,
       };
     });
+  });
+}
+
+/**
+ * Serve a single product's image as raw bytes.
+ *
+ * The list endpoint only returns a `hasImage` flag (see listProducts) so the
+ * catalogue payload stays small. The full image is fetched on demand here,
+ * decoded from its stored data-URL, and returned with the correct MIME type.
+ * Authorization is the same as reading a product (`products.view`).
+ */
+export async function getProductImage(
+  headers: Headers,
+  productId: string,
+): Promise<{ mime: string; bytes: Buffer }> {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "products.view" });
+    const rows = await db
+      .select({ imageUrl: products.imageUrl })
+      .from(products)
+      .where(eq(products.id, productId))
+      .limit(1);
+    const imageUrl = rows[0]?.imageUrl;
+    if (!imageUrl) {
+      throw new ApiError(404, "NOT_FOUND", "Ce produit n’a pas de photo.");
+    }
+    const match = /^data:([^;,]+);base64,(.*)$/s.exec(imageUrl);
+    if (!match) {
+      throw new ApiError(400, "INVALID_IMAGE", "Image mal formatée.");
+    }
+    const mime = match[1]!.toLowerCase();
+    const bytes = Buffer.from(match[2]!, "base64");
+    if (bytes.length === 0) {
+      throw new ApiError(400, "INVALID_IMAGE", "Image vide.");
+    }
+    return { mime, bytes };
   });
 }
 
