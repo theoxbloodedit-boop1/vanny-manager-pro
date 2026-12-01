@@ -1,4 +1,4 @@
-import { eq, inArray, or, sql, desc, type SQL } from "drizzle-orm";
+import { eq, inArray, or, sql, desc, and, type SQL } from "drizzle-orm";
 import * as z from "zod";
 import { getAuthDb } from "../auth/db";
 import { getAuth } from "../auth";
@@ -296,6 +296,36 @@ const roleBody = z.object({
   memberId: z.string().min(1),
   role: z.enum(inviteableRoles),
 });
+
+const sellerGoalBody = z.object({
+  memberId: z.string().min(1),
+  /** Objectif de CA en minor units (0 = aucun objectif). Jamais un bénéfice. */
+  goalMinor: z.number().int().min(0).max(100_000_000_00),
+});
+
+/**
+ * Fixe l'objectif de chiffre d'affaires individuel d'un vendeur.
+ * Réservé au propriétaire/admin (permission `members.manage`). L'objectif est
+ * un CA (minor units), jamais un bénéfice. 0 = supprimer l'objectif.
+ */
+export async function updateSellerGoal(headers: Headers, raw: unknown) {
+  const body = sellerGoalBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  await withTenantDb(orgId, (db) =>
+    authorize(db, { userId, permission: "members.manage" }),
+  );
+  const res = await withTenantDb(orgId, async (db) => {
+    return db
+      .update(members)
+      .set({ sellerGoalMinor: body.goalMinor })
+      .where(and(eq(members.id, body.memberId), eq(members.organizationId, orgId)))
+      .returning({ id: members.id, sellerGoalMinor: members.sellerGoalMinor });
+  });
+  if (res.length === 0) {
+    throw new ApiError(404, "MEMBER_NOT_FOUND", "Membre introuvable");
+  }
+  return { ok: true, sellerGoalMinor: Number(res[0]!.sellerGoalMinor) };
+}
 
 /**
  * Change a member's role. Roles are read from the database on every

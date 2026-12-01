@@ -5,6 +5,7 @@ import {
   boolean,
   uuid,
   integer,
+  bigint,
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
@@ -129,6 +130,12 @@ export const members = pgTable(
       .references(() => users.id, { onDelete: "cascade" }),
     /** Comma-separated role codes ("owner" | "owner,admin" | ...). */
     role: text("role").notNull(),
+    /**
+     * Objectif de chiffre d'affaires individuel du vendeur (minor units).
+     * 0 = aucun objectif défini. Fixé par le propriétaire/admin ;
+     * le tableau de bord vendeur affiche le taux de réalisation.
+     */
+    sellerGoalMinor: bigint("seller_goal_minor", { mode: "number" }).notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
   },
   (t) => [
