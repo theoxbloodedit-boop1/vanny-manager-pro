@@ -114,6 +114,38 @@ describe("reconnect (ADR-0021): existing user lands on their org", () => {
     expect(me.role).toBe("owner");
   });
 
+  it("repairs a stale active-organization pointer and restores the existing owner org", async () => {
+    const alice = await signup("Alice Stale Org", "alice-stale-org@example.cd");
+    await verifyEmail("alice-stale-org@example.cd");
+    const aliceOrg = await runOnboarding(alice.headers, {
+      name: "Organisation Alice", slug: "organisation-alice", sector: "boutique",
+      baseCurrency: "USD", timezone: "Africa/Kinshasa", firstBranchName: "Siège",
+    });
+
+    const bob = await signup("Bob Other Org", "bob-other-org@example.cd");
+    await verifyEmail("bob-other-org@example.cd");
+    const bobOrg = await runOnboarding(bob.headers, {
+      name: "Organisation Bob", slug: "organisation-bob", sector: "boutique",
+      baseCurrency: "USD", timezone: "Africa/Kinshasa", firstBranchName: "Siège",
+    });
+
+    const aliceSession = await getAuth().api.getSession({ headers: alice.headers });
+    if (!aliceSession) throw new Error("Alice session not found");
+    // Simulate a stale session pointer: Bob's org exists, but Alice is not a member.
+    await admin.query(
+      `UPDATE session SET active_organization_id = $1 WHERE id = $2`,
+      [bobOrg.orgId, aliceSession.session.id],
+    );
+
+    const recovered = await getMe(alice.headers);
+    expect(recovered.authenticated).toBe(true);
+    expect(recovered.organization?.id).toBe(aliceOrg.orgId);
+    expect(recovered.organization?.name).toBe("Organisation Alice");
+    expect(recovered.organizations?.map((org) => org.id)).toEqual([aliceOrg.orgId]);
+    const repairedSession = await getAuth().api.getSession({ headers: alice.headers });
+    expect(repairedSession?.session.activeOrganizationId).toBe(aliceOrg.orgId);
+  });
+
   it("a user with NO org still sees onboarding (nothing is invented)", async () => {
     const fresh = await signup("Bob NoOrg", "bob-noorg@example.cd");
     await verifyEmail("bob-noorg@example.cd");
