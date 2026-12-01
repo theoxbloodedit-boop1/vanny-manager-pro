@@ -303,3 +303,33 @@ describe("RLS — tenant B is unaffected by all of the above", () => {
     expect(rows[0]?.id).toBe(PROD_B);
   });
 });
+
+describe("new tenant-scoped features — audit, variants and promotions", () => {
+  it("keeps the activity journal append-only, even for the schema owner", async () => {
+    const id = "33333333-4444-4555-8666-777777777777";
+    await admin.query(
+      `INSERT INTO activity_log (id, org_id, action) VALUES ($1, $2, 'test audit')`,
+      [id, ORG_A],
+    );
+    await expect(
+      admin.query(`UPDATE activity_log SET action = 'tampered' WHERE id = $1`, [id]),
+    ).rejects.toThrow(/append-only/);
+    await expect(admin.query(`DELETE FROM activity_log WHERE id = $1`, [id])).rejects.toThrow(/append-only/);
+  });
+
+  it("rejects cross-tenant product variants and promotion targets at the database layer", async () => {
+    const variantId = "44444444-5555-4666-8777-888888888888";
+    await expect(
+      admin.query(
+        `INSERT INTO product_variants (id, org_id, product_id, name) VALUES ($1, $2, $3, 'foreign')`,
+        [variantId, ORG_B, PROD_A],
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+    await expect(
+      admin.query(
+        `INSERT INTO promotions (id, org_id, name, kind, value, product_id) VALUES ($1, $2, 'foreign', 'percent', 10, $3)`,
+        ["55555555-6666-4777-8888-999999999999", ORG_B, PROD_A],
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+  });
+});

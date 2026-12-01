@@ -132,6 +132,31 @@ export const productPrices = pgTable(
   ],
 ).enableRLS();
 
+/** Sellable SKU variant (size/color/etc.). Prices override the parent product
+ * independently by currency; NULL means inherit that currency’s base price. */
+export const productVariants = pgTable(
+  "product_variants",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    name: text("name").notNull(),
+    sku: text("sku"),
+    barcode: text("barcode"),
+    priceUsdMinor: bigint("price_usd_minor", { mode: "number" }),
+    priceCdfMinor: bigint("price_cdf_minor", { mode: "number" }),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "product_variants_product_org_fk" }).onDelete("cascade"),
+    unique("product_variants_id_org_uq").on(t.id, t.orgId),
+    uniqueIndex("product_variants_org_sku_uq").on(t.orgId, t.sku),
+    index("product_variants_product_idx").on(t.productId),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
 /**
  * ADR-0004 / ADR-0018 — APPEND-ONLY stock ledger.
  *

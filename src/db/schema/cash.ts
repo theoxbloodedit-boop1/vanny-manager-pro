@@ -7,6 +7,7 @@ import {
   timestamp,
   index,
   uniqueIndex,
+  unique,
   type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
@@ -89,6 +90,7 @@ export const cashSessions = pgTable(
     note: text("note"),
   },
   (t) => [
+    unique("cash_sessions_id_org_uq").on(t.id, t.orgId),
     /**
      * THE core invariant: at most one OPEN session per register per currency.
      * A partial unique index — Postgres rejects a second open session outright.

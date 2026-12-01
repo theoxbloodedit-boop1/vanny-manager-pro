@@ -346,6 +346,11 @@ export function ActivityPanel() {
                 <p className="text-xs text-muted-foreground">
                   {a.actorName ?? "—"} · {new Date(a.createdAt).toLocaleString("fr-FR")}
                 </p>
+                {a.detail && Object.keys(a.detail).length > 0 && (
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    {Object.entries(a.detail).filter(([key]) => !["saleId", "promotionId", "variantId", "memberId", "productId", "sessionId", "branchId"].includes(key)).map(([key, value]) => `${key}: ${String(value)}`).join(" · ")}
+                  </p>
+                )}
               </div>
             </li>
           ))}

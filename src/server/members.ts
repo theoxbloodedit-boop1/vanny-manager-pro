@@ -6,6 +6,7 @@ import { withTenantDb } from "../db/tenant";
 import { branches, branchAccess } from "../db/schema/org";
 import { invitations, members, users } from "../db/schema/auth";
 import { cashSessions } from "../db/schema/cash";
+import { activityLog } from "../db/schema/sections";
 import { customers } from "../db/schema/sales";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
@@ -273,7 +274,11 @@ export async function inviteMember(headers: Headers, raw: unknown) {
     },
     headers,
   });
-  return { invitationId: (invitation as { id: string }).id };
+  const invitationId = (invitation as { id: string }).id;
+  await withTenantDb(orgId, async (db) => {
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Invitation membre créée", detail: { invitationId, email: body.email, role: body.role } });
+  });
+  return { invitationId };
 }
 
 const cancelInviteBody = z.object({ invitationId: z.string().min(1) });
@@ -288,6 +293,9 @@ export async function cancelInvitation(headers: Headers, raw: unknown) {
   await getAuth().api.cancelInvitation({
     body: { invitationId: body.invitationId },
     headers,
+  });
+  await withTenantDb(orgId, async (db) => {
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Invitation membre annulée", detail: { invitationId: body.invitationId } });
   });
   return { ok: true };
 }
@@ -311,20 +319,17 @@ const sellerGoalBody = z.object({
 export async function updateSellerGoal(headers: Headers, raw: unknown) {
   const body = sellerGoalBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
-  await withTenantDb(orgId, (db) =>
-    authorize(db, { userId, permission: "members.manage" }),
-  );
   const res = await withTenantDb(orgId, async (db) => {
-    return db
-      .update(members)
+    await authorize(db, { userId, permission: "members.manage" });
+    const rows = await db.update(members)
       .set({ sellerGoalMinor: body.goalMinor })
       .where(and(eq(members.id, body.memberId), eq(members.organizationId, orgId)))
       .returning({ id: members.id, sellerGoalMinor: members.sellerGoalMinor });
+    if (!rows[0]) throw new ApiError(404, "MEMBER_NOT_FOUND", "Membre introuvable");
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Objectif vendeur modifié", detail: { memberId: body.memberId, goalMinor: body.goalMinor } });
+    return rows[0];
   });
-  if (res.length === 0) {
-    throw new ApiError(404, "MEMBER_NOT_FOUND", "Membre introuvable");
-  }
-  return { ok: true, sellerGoalMinor: Number(res[0]!.sellerGoalMinor) };
+  return { ok: true, sellerGoalMinor: Number(res.sellerGoalMinor) };
 }
 
 /**
@@ -364,6 +369,9 @@ export async function changeMemberRole(headers: Headers, raw: unknown) {
   await auth.api.updateMemberRole({
     body: { memberId: body.memberId, role: body.role, organizationId: orgId },
     headers,
+  });
+  await withTenantDb(orgId, async (db) => {
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Rôle membre modifié", detail: { memberId: body.memberId, previousRole: target.role, role: body.role } });
   });
   return { ok: true };
 }

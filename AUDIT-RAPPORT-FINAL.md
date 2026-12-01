@@ -98,3 +98,20 @@ Architecture : `src/server/*` (logique métier + RBAC), `src/app/api/*` (routes)
 
 ---
 *Rapport généré automatiquement — Vanny Manager Pro, 2026-11-28.*
+
+---
+
+## 7. Addendum — extensions métier intégrées
+
+Les éléments signalés comme manquants lors de l'audit ont été implémentés dans la phase suivante :
+
+- **Variantes produit** : tailles/couleurs avec SKU et code-barres optionnels, prix d'override USD/CDF avec héritage du prix parent, sélection au POS et recherche scanner. Les lignes de vente gardent le nom de variante en snapshot.
+- **Promotions** : pourcentage ou remise fixe dans une devise explicitement choisie, application à tout le panier ou à un produit, fenêtres de validité facultatives. Le serveur valide la promotion et recalcule le montant de remise; il n'accepte pas le montant promotionnel du navigateur comme vérité.
+- **Journal d'audit général** : écritures atomiques pour ventes, annulations/remboursements, mutations catalogue/variantes/promotions, gestion de caisse, invitations, changement de rôle et objectifs vendeurs. Les écritures client fournies à la main sont refusées; un trigger PostgreSQL empêche UPDATE/DELETE direct.
+- **Ouverture/fermeture de caisse** : écran protégé par les permissions caisse, fonds d'ouverture, comptage de clôture, montant attendu et écart. Les ventes espèces sont liées à la session ouverte correspondante quand elle existe.
+- **Isolation** : variantes et promotions référencent leurs produits via clés étrangères composites tenant-scoped; l'affichage des sessions de caisse requiert une succursale autorisée.
+- **Migration** : `0016_variants_promotions_cash_audit.sql` (journal de migration aligné, y compris `0015_seller_goal_and_performance`).
+
+**Vérification de l'addendum** : `tsc --noEmit` ✅ · `eslint src/` ✅ · `drizzle-kit check` ✅ · **Vitest : 226 tests / 23 fichiers** ✅ · `next build --webpack` ✅. Les tests PostgreSQL vérifient l'append-only du journal et le rejet des références produit inter-tenant.
+
+Aucun déploiement Vercel n'a été lancé.

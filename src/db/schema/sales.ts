@@ -4,8 +4,10 @@ import {
   text,
   bigint,
   integer,
+  boolean,
   timestamp,
   index,
+  foreignKey,
   uniqueIndex,
   type AnyPgColumn,
 } from "drizzle-orm/pg-core";
@@ -13,7 +15,8 @@ import { desc } from "drizzle-orm";
 import { currencyEnum, saleStatusEnum } from "./enums";
 import { branches, organizations } from "./org";
 import { users } from "./auth";
-import { products } from "./catalog";
+import { cashSessions } from "./cash";
+import { products, productVariants } from "./catalog";
 import { tenantIsolationPolicy } from "./rls";
 
 /**
@@ -103,6 +106,9 @@ export const sales = pgTable(
      * `totalMinor - discountMinor`. 0 = aucune remise.
      */
     discountMinor: bigint("discount_minor", { mode: "number" }).notNull().default(0),
+    promotionId: uuid("promotion_id"),
+    promotionName: text("promotion_name"),
+    cashSessionId: uuid("cash_session_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -112,6 +118,7 @@ export const sales = pgTable(
     index("sales_customer_idx").on(t.customerId),
     /** Unique per (org, idempotencyKey) — the anti-duplicate-transaction guard. */
     uniqueIndex("sales_org_idempotency_uq").on(t.orgId, t.idempotencyKey),
+    foreignKey({ columns: [t.cashSessionId, t.orgId], foreignColumns: [cashSessions.id, cashSessions.orgId], name: "sales_cash_session_org_fk" }),
     tenantIsolationPolicy(t.orgId),
   ],
 ).enableRLS();
@@ -131,6 +138,7 @@ export const salesItems = pgTable(
       .notNull()
       .references((): AnyPgColumn => sales.id, { onDelete: "cascade" }),
     productId: uuid("product_id").references(() => products.id),
+    variantId: uuid("variant_id"),
     name: text("name").notNull(),
     qty: integer("qty").notNull(),
     unitPriceMinor: bigint("unit_price_minor", { mode: "number" }).notNull(),
@@ -138,6 +146,32 @@ export const salesItems = pgTable(
   },
   (t) => [
     index("sales_items_sale_idx").on(t.saleId),
+    foreignKey({ columns: [t.variantId, t.orgId], foreignColumns: [productVariants.id, productVariants.orgId], name: "sales_items_variant_org_fk" }),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+
+/** Tenant-scoped promotions; discount is either a percent or fixed minor-unit amount. */
+export const promotions = pgTable(
+  "promotions",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    kind: text("kind").notNull(),
+    currency: currencyEnum("currency"),
+    value: integer("value").notNull(),
+    productId: uuid("product_id"),
+    startsAt: timestamp("starts_at", { withTimezone: true }),
+    endsAt: timestamp("ends_at", { withTimezone: true }),
+    isActive: boolean("is_active").notNull().default(true),
+    createdBy: text("created_by"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("promotions_org_active_idx").on(t.orgId, t.isActive),
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "promotions_product_org_fk" }).onDelete("cascade"),
     tenantIsolationPolicy(t.orgId),
   ],
 ).enableRLS();

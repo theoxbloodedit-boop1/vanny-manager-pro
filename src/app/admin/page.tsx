@@ -51,6 +51,9 @@ import {
 } from "@/themes/themes";
 import { useBranding } from "@/lib/use-branding";
 import { CatalogPanel } from "@/components/catalog-panel";
+import { VariantsPanel } from "@/components/variants-panel";
+import { PromotionsPanel } from "@/components/promotions-panel";
+import { CashPanel } from "@/components/cash-panel";
 import { StockPanel } from "@/components/stock-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { BrandingPanel } from "@/components/branding-panel";
@@ -346,6 +349,7 @@ export default function AdminPage() {
   const canManageBranches = perms.includes("branches.manage");
   const canManageCategories = perms.includes("categories.manage");
   const canEditCatalog = perms.includes("products.create");
+  const canManagePromotions = perms.includes("promotions.manage");
   const canEditStock = perms.includes("inventory.adjust");
   const canSeeInvites = canInvite;
   const canTheme = perms.includes("org.settings.manage");
@@ -521,6 +525,8 @@ export default function AdminPage() {
               </div>
               {canManageCategories && <CategoryManager canEdit />}
               <CatalogPanel canEdit={canEditCatalog} />
+              <VariantsPanel canEdit={perms.includes("products.update")} />
+              {canManagePromotions && <PromotionsPanel canManage={canManagePromotions} />}
             </div>
           )}
 
@@ -1003,6 +1009,9 @@ export default function AdminPage() {
           {section === "activity" && (
             <ActivityPanel />
           )}
+
+          {/* ---- CAISSE ---- */}
+          {section === "cash" && <CashPanel />}
 
           {/* ---- RAPPORTS / BI ---- */}
           {section === "rapports" && (

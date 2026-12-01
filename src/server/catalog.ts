@@ -20,11 +20,13 @@ import {
   products,
   productPrices,
   stockMovements,
+  productVariants,
 } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
 import { computeMargin } from "../lib/money";
 import { ApiError } from "./errors";
 import { validateImageDataUrl } from "./images";
+import { activityLog } from "../db/schema/sections";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
 
@@ -249,6 +251,7 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
           ilike(sql`unaccent(${products.name})`, sql`unaccent(${pattern})`),
           ilike(products.sku, pattern),
           ilike(products.barcode, pattern),
+          sql`exists (select 1 from product_variants pv where pv.product_id = ${products.id} and pv.org_id = ${orgId} and pv.is_active = true and (pv.sku ilike ${pattern} or pv.barcode ilike ${pattern}))`,
         )!,
       );
     }
@@ -299,6 +302,17 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
       priceBy.set(key, entry);
     }
 
+    const variantRows = await db
+      .select()
+      .from(productVariants)
+      .where(eq(productVariants.isActive, true));
+    const variantsByProduct = new Map<string, typeof variantRows>();
+    for (const variant of variantRows) {
+      const rows = variantsByProduct.get(variant.productId) ?? [];
+      rows.push(variant);
+      variantsByProduct.set(variant.productId, rows);
+    }
+
     return productRows.map((p) => {
       const prices = priceBy.get(p.id) ?? {};
       const totalStock = p.kind === "product" ? (stockByProduct.get(p.id) ?? 0) : null;
@@ -319,6 +333,11 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
         marginPctCdf: computeMargin(p.costCdfMinor ?? null, prices.CDF ?? null).marginPct,
         totalStock,
         lowStock,
+        variants: (variantsByProduct.get(p.id) ?? []).map((v) => ({
+          id: v.id, name: v.name, sku: v.sku, barcode: v.barcode,
+          priceUsdMinor: v.priceUsdMinor ?? prices.USD ?? null,
+          priceCdfMinor: v.priceCdfMinor ?? prices.CDF ?? null,
+        })),
       };
     });
   });
@@ -413,6 +432,7 @@ export async function createProduct(headers: Headers, raw: unknown) {
         ? [{ productId: id, orgId, currency: "CDF" as const, amountMinor: body.prices.CDF, updatedBy: userId }]
         : []),
     ]);
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Produit créé", detail: { productId: id, name: body.name } });
     return { id };
   });
 }
@@ -505,6 +525,7 @@ export async function updateProduct(
         );
       }
     }
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Produit modifié", detail: { productId, fields: Object.keys(body) } });
     return { ok: true };
   });
 }
@@ -534,6 +555,45 @@ export async function deleteProduct(headers: Headers, productId: string) {
       .where(eq(products.id, productId))
       .returning({ id: products.id });
     if (rows.length === 0) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
+    return { ok: true };
+  });
+}
+
+
+const variantBody = z.object({
+  name: z.string().min(1).max(80),
+  sku: z.string().max(64).nullable().optional(),
+  barcode: z.string().max(64).nullable().optional(),
+  priceUsdMinor: z.number().int().positive().nullable().optional(),
+  priceCdfMinor: z.number().int().positive().nullable().optional(),
+});
+
+export async function createProductVariant(headers: Headers, productId: string, raw: unknown) {
+  const body = variantBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "products.update" });
+    const [parent] = await db.select({ id: products.id }).from(products).where(eq(products.id, productId)).limit(1);
+    if (!parent) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
+    const id = uuidv7();
+    try {
+      await db.insert(productVariants).values({ id, orgId, productId, name: body.name, sku: body.sku ?? null, barcode: body.barcode ?? null, priceUsdMinor: body.priceUsdMinor ?? null, priceCdfMinor: body.priceCdfMinor ?? null });
+      await db.insert(activityLog).values({ orgId, actorId: userId, action: "Variante ajoutée", detail: { productId, variantId: id, name: body.name } });
+    } catch (e) {
+      if (String(e).includes("product_variants_org_sku_uq")) throw new ApiError(409, "SKU_EXISTS", "Cette référence SKU existe déjà.");
+      throw e;
+    }
+    return { id };
+  });
+}
+
+export async function removeProductVariant(headers: Headers, variantId: string) {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "products.update" });
+    const rows = await db.update(productVariants).set({ isActive: false }).where(eq(productVariants.id, variantId)).returning({ id: productVariants.id });
+    if (!rows[0]) throw new ApiError(404, "NOT_FOUND", "Variante introuvable.");
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Variante supprimée", detail: { variantId } });
     return { ok: true };
   });
 }

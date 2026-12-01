@@ -18,6 +18,7 @@ export const PERMISSIONS = [
   "products.update",
   "products.delete",
   "categories.manage",
+  "promotions.manage",
   // inventory
   "inventory.view",
   "inventory.adjust",
@@ -94,6 +95,7 @@ const ADMIN: readonly Permission[] = [
   "products.update",
   "products.delete",
   "categories.manage",
+  "promotions.manage",
   "inventory.view",
   "inventory.adjust",
   "inventory.transfer",

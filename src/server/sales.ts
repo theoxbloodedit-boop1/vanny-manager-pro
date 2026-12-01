@@ -2,9 +2,12 @@ import { eq, and, gte, sql, desc, type SQL } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { members, users } from "../db/schema/auth";
+import { cashSessions } from "../db/schema/cash";
 import { branches } from "../db/schema/org";
-import { products, stockMovements } from "../db/schema/catalog";
-import { customers, sales, salesItems } from "../db/schema/sales";
+import { products, productVariants, stockMovements } from "../db/schema/catalog";
+import { customers, sales, salesItems, promotions } from "../db/schema/sales";
+import { activityLog } from "../db/schema/sections";
+import { calculatePromotionDiscount } from "./promotions";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
@@ -26,6 +29,7 @@ const PAYMENT_METHODS = ["cash", "card", "credit", "transfer"] as const;
 
 const saleItemBody = z.object({
   productId: z.string().uuid().optional(),
+  variantId: z.string().uuid().optional(),
   name: z.string().min(1).max(200),
   qty: z.number().int().min(1).max(9999),
   unitPriceMinor: z.number().int().min(0),
@@ -52,6 +56,7 @@ const saleBody = z.object({
    * = total - remise. 0 = aucune remise.
    */
   discountMinor: z.number().int().min(0).optional(),
+  promotionId: z.string().uuid().optional(),
   items: z.array(saleItemBody).min(1).max(200),
 });
 
@@ -183,6 +188,14 @@ export async function createSale(headers: Headers, raw: unknown) {
     }
     const sellerMemberId = sellerRows[0]!.id;
     const sellerName = sellerRows[0]!.name;
+    let cashSessionId: string | null = null;
+    if (body.paymentMethod === "cash") {
+      const [openSession] = await db.select({ id: cashSessions.id }).from(cashSessions).where(and(
+        eq(cashSessions.branchId, body.branchId), eq(cashSessions.currency, body.currency),
+        eq(cashSessions.cashierMemberId, sellerMemberId), eq(cashSessions.status, "open"),
+      )).limit(1);
+      cashSessionId = openSession?.id ?? null;
+    }
 
     // Resolve or create the customer (captures the WhatsApp number).
     let customerId: string | null = body.customerId ?? null;
@@ -232,7 +245,22 @@ export async function createSale(headers: Headers, raw: unknown) {
     const totalMinor = lineTotals.reduce((a, b) => a + b, 0);
 
     // --- REMISE : ne peut jamais dépasser le total (le montant payé reste ≥ 0).
-    const discountMinor = body.discountMinor ?? 0;
+    let promotionId: string | null = null;
+    let promotionName: string | null = null;
+    let discountMinor = body.discountMinor ?? 0;
+    if (body.promotionId) {
+      const now = new Date();
+      const [promo] = await db.select().from(promotions).where(and(
+        eq(promotions.id, body.promotionId), eq(promotions.orgId, orgId), eq(promotions.isActive, true),
+        sql`(${promotions.startsAt} IS NULL OR ${promotions.startsAt} <= ${now})`,
+        sql`(${promotions.endsAt} IS NULL OR ${promotions.endsAt} >= ${now})`,
+      )).limit(1);
+      if (!promo) throw new ApiError(400, "PROMOTION_INVALID", "Cette promotion n’est plus valide.");
+      const applied = calculatePromotionDiscount(promo, body.currency, body.items);
+      promotionId = applied.id;
+      promotionName = applied.name;
+      discountMinor = applied.discountMinor;
+    }
     if (discountMinor > totalMinor) {
       throw new ApiError(400, "INVALID_DISCOUNT", "La remise ne peut pas dépasser le total de la vente.");
     }
@@ -269,6 +297,14 @@ export async function createSale(headers: Headers, raw: unknown) {
       }
     }
 
+    for (const item of body.items) {
+      if (item.variantId) {
+        if (!item.productId) throw new ApiError(400, "INVALID_VARIANT", "Une variante doit être liée à un produit.");
+        const [variant] = await db.select({ id: productVariants.id }).from(productVariants).where(and(eq(productVariants.id, item.variantId), eq(productVariants.productId, item.productId), eq(productVariants.isActive, true))).limit(1);
+        if (!variant) throw new ApiError(400, "INVALID_VARIANT", "Cette variante n’appartient pas au produit sélectionné.");
+      }
+    }
+
     const saleId = uuidv7();
     const [saleRow] = await db
       .insert(sales)
@@ -285,6 +321,9 @@ export async function createSale(headers: Headers, raw: unknown) {
         status: "completed",
         idempotencyKey: body.idempotencyKey ?? null,
         discountMinor,
+        promotionId,
+        promotionName,
+        cashSessionId,
       })
       .returning({ id: sales.id });
 
@@ -297,6 +336,7 @@ export async function createSale(headers: Headers, raw: unknown) {
           orgId,
           saleId: saleRow!.id,
           productId: it.productId ?? null,
+          variantId: it.variantId ?? null,
           name: it.name,
           qty: it.qty,
           unitPriceMinor: it.unitPriceMinor,
@@ -330,6 +370,11 @@ export async function createSale(headers: Headers, raw: unknown) {
         .set({ creditMinor: sql`${customers.creditMinor} + ${paidMinor}`, updatedAt: new Date() })
         .where(eq(customers.id, customerId));
     }
+
+    await db.insert(activityLog).values({
+      orgId, actorId: userId, actorName: sellerName, action: "Vente créée",
+      detail: { saleId: saleRow!.id, totalMinor, discountMinor, currency: body.currency, paymentMethod: body.paymentMethod, promotionName, itemCount: body.items.length },
+    });
 
     return {
       saleId: saleRow!.id,
@@ -552,6 +597,7 @@ export async function cancelSale(headers: Headers, saleId: string) {
         .where(eq(customers.id, sale.customerId));
     }
 
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente annulée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });
     return { ok: true, saleId, status: "voided" as const };
   });
 }
@@ -630,6 +676,7 @@ export async function refundSale(headers: Headers, saleId: string) {
         .where(eq(customers.id, sale.customerId));
     }
 
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente remboursée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });
     return { ok: true, saleId, status: "refunded" as const };
   });
 }

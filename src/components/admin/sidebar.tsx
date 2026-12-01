@@ -2,6 +2,7 @@
 
 import {
   Banknote,
+  CircleDollarSign,
   Boxes,
   LayoutDashboard,
   LogOut,
@@ -39,6 +40,7 @@ export type AdminSection =
   | "suppliers"
   | "sync"
   | "activity"
+  | "cash"
   | "rapports";
 
 interface NavItem {
@@ -65,6 +67,7 @@ const NAV: NavItem[] = [
   { id: "suppliers", label: "Fournisseurs", icon: Truck, perm: ["suppliers.view"] },
   { id: "sync", label: "Synchronisation", icon: Smartphone, perm: ["audit.view"] },
   { id: "activity", label: "Activité", icon: ScrollText, perm: ["audit.view"] },
+  { id: "cash", label: "Gestion de caisse", icon: CircleDollarSign, perm: ["cash.view"] },
   { id: "team", label: "Équipe", icon: Users, perm: ["members.invite", "members.manage"] },
   { id: "branches", label: "Succursales", icon: Store, perm: ["branches.manage"] },
   { id: "branding", label: "Identité", icon: Palette, perm: ["org.settings.manage"] },

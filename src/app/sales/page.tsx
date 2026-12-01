@@ -60,6 +60,7 @@ interface Product {
   priceCdfMinor?: number | null;
   totalStock?: number | null;
   hasImage?: boolean;
+  variants?: Array<{ id: string; name: string; barcode?: string | null; priceUsdMinor?: number | null; priceCdfMinor?: number | null }>;
 }
 interface Customer {
   id: string;
@@ -72,6 +73,8 @@ interface SaleItem {
   name: string;
   qty: number;
   unitPriceMinor: number;
+  variantId?: string;
+  cartKey: string;
 }
 interface Sale {
   id: string;
@@ -101,10 +104,11 @@ interface PendingSale {
   idempotencyKey: string;
   /** Remise en minor units (≤ total). 0 = aucune remise. */
   discountMinor?: number;
+  promotionId?: string | undefined;
   customerId?: string | undefined;
   customerName: string;
   customerPhone?: string | undefined;
-  items: SaleItem[];
+  items: Array<Omit<SaleItem, "cartKey">>;
 }
 
 /** Génère une clé idéempotente côté client (UUID v4 via Web Crypto). */
@@ -168,6 +172,8 @@ export default function SalesPage() {
 
   const [branchId, setBranchId] = useState("");
   const [cart, setCart] = useState<SaleItem[]>([]);
+  const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({});
+  const [promotionId, setPromotionId] = useState("");
   const [customerName, setCustomerName] = useState("");
   const [customerPhone, setCustomerPhone] = useState("");
   const [customerId, setCustomerId] = useState<string | null>(null);
@@ -240,6 +246,10 @@ export default function SalesPage() {
     queryKey: ["products"],
     queryFn: () => getJson<Product[]>("/api/products"),
   });
+  const promotions = useQuery<Array<{ id: string; name: string; kind: "percent" | "fixed"; currency: Currency | null; value: number; productId: string | null }>>({
+    queryKey: ["active-promotions", currency],
+    queryFn: () => getJson(`/api/promotions?active=1&currency=${currency}`),
+  });
   const customers = useQuery<Customer[]>({
     queryKey: ["customers"],
     queryFn: () => getJson<Customer[]>("/api/customers"),
@@ -253,23 +263,23 @@ export default function SalesPage() {
   // Prix dans la devise de la caisse. USD et CDF sont strictement separes
   // (ADR-0005) : on ne convertit jamais. Si le produit n'a pas de prix dans
   // la devise choisie, il est invendable dans cette devise.
-  const productPrice = (p: Product): number | null =>
-    currency === "USD" ? p.priceUsdMinor ?? null : p.priceCdfMinor ?? null;
+  const productPrice = (p: Product, variantId?: string): number | null => {
+    const variant = p.variants?.find((v) => v.id === variantId);
+    if (currency === "USD") return variant?.priceUsdMinor ?? p.priceUsdMinor ?? null;
+    return variant?.priceCdfMinor ?? p.priceCdfMinor ?? null;
+  };
+  const hasPriceInCurrency = (p: Product): boolean => productPrice(p, selectedVariants[p.id]) !== null;
 
-  const hasPriceInCurrency = (p: Product): boolean => productPrice(p) !== null;
-
-  const addProduct = (p: Product) => {
-    const price = productPrice(p);
-    if (price === null) return; // pas de prix dans la devise de la caisse
+  const addProduct = (p: Product, explicitVariantId?: string) => {
+    const variantId = explicitVariantId ?? selectedVariants[p.id] ?? undefined;
+    const price = productPrice(p, variantId);
+    if (price === null) return;
+    const cartKey = `${p.id}:${variantId ?? "base"}`;
+    const variantName = p.variants?.find((v) => v.id === variantId)?.name;
     setCart((prev) => {
-      const idx = prev.findIndex((c) => c.productId === p.id);
-      if (idx >= 0) {
-        const next = [...prev];
-        const item = next[idx]!;
-        next[idx] = { ...item, qty: item.qty + 1 };
-        return next;
-      }
-      return [...prev, { productId: p.id, name: p.name, qty: 1, unitPriceMinor: price }];
+      const idx = prev.findIndex((c) => c.cartKey === cartKey);
+      if (idx >= 0) { const next = [...prev]; next[idx] = { ...next[idx]!, qty: next[idx]!.qty + 1 }; return next; }
+      return [...prev, { productId: p.id, ...(variantId ? { variantId } : {}), cartKey, name: variantName ? `${p.name} · ${variantName}` : p.name, qty: 1, unitPriceMinor: price }];
     });
   };
 
@@ -280,32 +290,27 @@ export default function SalesPage() {
       const code = barcode.trim();
       if (!code) return;
       const found = await getJson<Product[]>(`/api/products?q=${encodeURIComponent(code)}`);
-      const match = found.find((p) => p.barcode === code) ?? found[0];
+      const match = found.find((p) => p.barcode === code) ?? found.find((p) => p.variants?.some((v) => v.barcode === code)) ?? found[0];
       if (!match) throw new Error(`Aucun produit pour le code-barres « ${code} ».`);
-      if (!hasPriceInCurrency(match)) {
+      const matchedVariant = match.variants?.find((v) => v.barcode === code);
+      if (productPrice(match, matchedVariant?.id ?? selectedVariants[match.id]) === null) {
         throw new Error(`« ${match.name} » n'a pas de prix en ${currency}.`);
       }
-      addProduct(match);
+      addProduct(match, matchedVariant?.id);
       setBarcode("");
     },
     onError: (e: Error) => setError(e.message),
   });
 
-  const setQty = (productId: string, qty: number) => {
-    setCart((prev) =>
-      prev
-        .map((c) => (c.productId === productId ? { ...c, qty: Math.max(1, qty) } : c))
-        .filter((c) => c.qty > 0),
-    );
+  const setQty = (cartKey: string, qty: number) => {
+    setCart((prev) => prev.map((c) => (c.cartKey === cartKey ? { ...c, qty: Math.max(1, qty) } : c)));
   };
-  const removeItem = (productId: string) => {
-    setCart((prev) => prev.filter((c) => c.productId !== productId));
-  };
+  const removeItem = (cartKey: string) => setCart((prev) => prev.filter((c) => c.cartKey !== cartKey));
 
   const totalMinor = cart.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0);
-
-  // Remise en minor units, bornée au total du panier (comme le serveur).
-  const discountMinor = Math.max(0, Math.min(parseInt(discountInput || "0", 10) || 0, totalMinor));
+  const chosenPromotion = promotions.data?.find((p) => p.id === promotionId);
+  const promotionEligibleTotal = chosenPromotion ? cart.filter((c) => !chosenPromotion.productId || c.productId === chosenPromotion.productId).reduce((sum,c)=>sum+c.qty*c.unitPriceMinor,0) : 0;
+  const discountMinor = chosenPromotion ? (chosenPromotion.kind === "percent" ? Math.floor(promotionEligibleTotal * chosenPromotion.value / 100) : Math.min(promotionEligibleTotal, chosenPromotion.value)) : Math.max(0, Math.min(parseInt(discountInput || "0", 10) || 0, totalMinor));
   const paidMinor = Math.max(0, totalMinor - discountMinor);
 
   const chooseCustomer = (c: Customer) => {
@@ -394,10 +399,11 @@ export default function SalesPage() {
         // comptabiliser la vente deux fois (ADR-0025).
         idempotencyKey: newIdempotencyKey(),
         discountMinor,
+        promotionId: promotionId || undefined,
         customerId: customerId ?? undefined,
         customerName,
         customerPhone: customerPhone || undefined,
-        items: cart,
+        items: cart.map(({ productId, variantId, name, qty, unitPriceMinor }) => ({ productId, ...(variantId ? { variantId } : {}), name, qty, unitPriceMinor })),
       };
       // Hors-ligne : la vente est enregistrée en attente et synchronisée au rebond.
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -627,9 +633,10 @@ export default function SalesPage() {
                         )}
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold">{p.name}</p>
+                          {p.variants?.length ? <Select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants(v => ({...v,[p.id]:e.target.value}))} className="mt-1 h-8 text-xs"><option value="">Produit standard</option>{p.variants.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select> : null}
                           <p className="text-xs text-muted-foreground">
                             {p.categoryName ? `${p.categoryName} · ` : ""}
-                            {hasPriceInCurrency(p) ? formatAmount(productPrice(p)!) : "prix n/a en " + currency}
+                            {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : "prix n/a en " + currency}
                           </p>
                         </div>
                       </div>
@@ -656,7 +663,7 @@ export default function SalesPage() {
               ) : (
                 <ul className="space-y-2">
                   {cart.map((c) => (
-                    <li key={c.productId} className="flex items-center gap-2">
+                    <li key={c.cartKey} className="flex items-center gap-2">
                       {(() => {
                         const prod = products.data?.find((x) => x.id === c.productId);
                         return prod?.hasImage ? (
@@ -670,12 +677,12 @@ export default function SalesPage() {
                       })()}
                       <span className="min-w-0 flex-1 truncate text-sm font-semibold">{c.name}</span>
                       <div className="flex items-center gap-1">
-                        <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.productId, c.qty - 1)} aria-label="diminuer">–</Button>
+                        <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.cartKey, c.qty - 1)} aria-label="diminuer">–</Button>
                         <span className="w-6 text-center text-sm tabular-nums">{c.qty}</span>
-                        <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.productId, c.qty + 1)} aria-label="augmenter">+</Button>
+                        <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.cartKey, c.qty + 1)} aria-label="augmenter">+</Button>
                       </div>
                       <span className="w-20 text-right text-sm tabular-nums">{formatAmount(c.qty * c.unitPriceMinor)}</span>
-                      <Button variant="ghost" className="h-7 w-7 p-0" onClick={() => removeItem(c.productId)} aria-label="supprimer">
+                      <Button variant="ghost" className="h-7 w-7 p-0" onClick={() => removeItem(c.cartKey)} aria-label="supprimer">
                         <Trash2 className="size-4 text-muted-foreground" />
                       </Button>
                     </li>
@@ -758,15 +765,22 @@ export default function SalesPage() {
                     ))}
                   </Select>
                 </Field>
+                <Field label="Promotion">
+                  <Select value={promotionId} onChange={(e) => setPromotionId(e.target.value)}>
+                    <option value="">Aucune promotion</option>
+                    {promotions.data?.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.kind === "percent" ? `${p.value}%` : `${p.value} ${p.currency}`}</option>)}
+                  </Select>
+                </Field>
                 <Field
-                  label="Remise (en minor units)"
+                  label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
                   hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
                 >
                   <Input
                     type="number"
                     min={0}
-                    value={discountInput}
+                    value={promotionId ? String(discountMinor) : discountInput}
                     onChange={(e) => setDiscountInput(e.target.value)}
+                    disabled={Boolean(promotionId)}
                     placeholder="0"
                   />
                 </Field>

@@ -99,6 +99,20 @@
       "when": 1795724004000,
       "tag": "0014_sale_idempotency_discount",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1795724005000,
+      "tag": "0015_seller_goal_and_performance",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1795724006000,
+      "tag": "0016_variants_promotions_cash_audit",
+      "breakpoints": true
     }
   ]
 }
