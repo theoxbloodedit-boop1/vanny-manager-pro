@@ -3,7 +3,7 @@ import * as z from "zod";
 import { getAuthDb } from "../auth/db";
 import { getAuth } from "../auth";
 import { withTenantDb } from "../db/tenant";
-import { branches, branchAccess } from "../db/schema/org";
+import { branches, branchAccess, organizations } from "../db/schema/org";
 import { invitations, members, users } from "../db/schema/auth";
 import { cashSessions } from "../db/schema/cash";
 import { activityLog } from "../db/schema/sections";
@@ -24,7 +24,11 @@ import { ROLES, type Role } from "./rbac/permissions";
  * Better Auth plugin itself on the calls that need it (defense in depth).
  */
 
-/** Session → { userId, active orgId } (401/404 fail-closed). Shared. */
+/**
+ * Resolve the caller's active organization from a real membership, not just
+ * the session pointer. A stale/missing pointer must not lock out an owner;
+ * conversely, a pointer to an org they do not belong to is never trusted.
+ */
 export async function requireActiveOrg(headers: Headers): Promise<{
   userId: string;
   orgId: string;
@@ -32,15 +36,47 @@ export async function requireActiveOrg(headers: Headers): Promise<{
   const auth = getAuth();
   const session = await auth.api.getSession({ headers });
   if (!session?.user) throw new ApiError(401, "UNAUTHORIZED", "Authentification requise");
-  const orgId = session.session.activeOrganizationId;
-  if (!orgId) {
-    throw new ApiError(
-      404,
-      "NO_ORGANIZATION",
-      "No active organization. Complete onboarding first.",
-    );
+
+  const userId = session.user.id;
+  const memberships = await getAuthDb()
+    .select({ organizationId: members.organizationId, role: members.role })
+    .from(members)
+    .where(eq(members.userId, userId));
+  if (memberships.length === 0) {
+    throw new ApiError(404, "NO_ORGANIZATION", "Aucune organisation associée à ce compte.");
   }
-  return { userId: session.user.id, orgId };
+
+  const organizationIds = [...new Set(memberships.map((membership) => membership.organizationId))];
+  const existingOrganizations = await getAuthDb()
+    .select({ id: organizations.id })
+    .from(organizations)
+    .where(inArray(organizations.id, organizationIds));
+  const existingIds = new Set(existingOrganizations.map((organization) => organization.id));
+  const validMemberships = memberships.filter((membership) => existingIds.has(membership.organizationId));
+  const activeOrganizationId = session.session.activeOrganizationId;
+  const activeMembership = validMemberships.find(
+    (membership) => membership.organizationId === activeOrganizationId,
+  );
+  const selectedMembership = activeMembership ?? [...validMemberships].sort((a, b) => {
+    const aOwner = a.role.includes("owner") ? 0 : 1;
+    const bOwner = b.role.includes("owner") ? 0 : 1;
+    return aOwner - bOwner;
+  })[0];
+
+  if (!selectedMembership) {
+    throw new ApiError(404, "NO_ORGANIZATION", "Aucune organisation associée à ce compte.");
+  }
+
+  const orgId = selectedMembership.organizationId;
+  if (orgId !== activeOrganizationId) {
+    try {
+      await auth.api.setActiveOrganization({ headers, body: { organizationId: orgId } });
+    } catch {
+      // Membership validation above is authoritative for this request.
+    }
+  }
+
+  return { userId, orgId };
 }
 
 // ---------------------------------------------------------------------------

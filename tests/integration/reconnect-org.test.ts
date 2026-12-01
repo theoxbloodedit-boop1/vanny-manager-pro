@@ -7,6 +7,7 @@ import { closeTenantPool } from "../../src/db/tenant";
 import { getMe } from "../../src/server/me";
 import { runOnboarding } from "../../src/server/onboarding";
 import { takeCapturedMails } from "../../src/server/email";
+import { requireActiveOrg } from "../../src/server/members";
 
 /**
  * ADR-0021 — reconnect: an existing user who signs back in must land on
@@ -102,7 +103,12 @@ describe("reconnect (ADR-0021): existing user lands on their org", () => {
     if (!cookie) throw new Error("sign-in did not set a session cookie");
     const fresh = new Headers({ cookie });
 
-    // The fresh session has NO active organization — the bug scenario.
+    // Business API guards must also recover the membership, not only /api/me.
+    // This fresh session has NO active organization pointer.
+    const activeOrg = await requireActiveOrg(fresh);
+    expect(activeOrg.userId).toBe(u.user.id);
+    expect(activeOrg.orgId).toBe(before.organization?.id);
+
     const me = await getMe(fresh);
     expect(me.authenticated).toBe(true);
 
@@ -136,6 +142,10 @@ describe("reconnect (ADR-0021): existing user lands on their org", () => {
       `UPDATE session SET active_organization_id = $1 WHERE id = $2`,
       [bobOrg.orgId, aliceSession.session.id],
     );
+
+    // Do not trust a foreign organization ID held by the session.
+    const activeOrg = await requireActiveOrg(alice.headers);
+    expect(activeOrg.orgId).toBe(aliceOrg.orgId);
 
     const recovered = await getMe(alice.headers);
     expect(recovered.authenticated).toBe(true);
