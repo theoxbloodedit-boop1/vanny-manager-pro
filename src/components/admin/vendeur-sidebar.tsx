@@ -6,6 +6,7 @@ import {
   Package,
   Receipt,
   Store,
+  Target,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -25,6 +26,7 @@ export type VendeurSection =
   | "overview"
   | "ventes"
   | "clients"
+  | "performance"
   | "catalogue";
 
 interface NavItem {
@@ -39,6 +41,7 @@ const NAV: NavItem[] = [
   { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
   { id: "ventes", label: "Mes ventes", icon: Receipt },
   { id: "clients", label: "Clients", icon: Users },
+  { id: "performance", label: "Performance", icon: Target },
   // Catalogue is read-only and gated on products.view: a cashier (who can sell
   // but not browse the catalogue) must not see this section.
   { id: "catalogue", label: "Catalogue", icon: Package, perm: ["products.view"] },

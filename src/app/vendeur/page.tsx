@@ -10,6 +10,7 @@ import {
   Users,
   Store,
   ArrowRight,
+  Target,
   TrendingUp,
   Phone,
 } from "lucide-react";
@@ -106,12 +107,39 @@ export default function VendeurPage() {
 
   const salesToday = useQuery<{ count: number; totalMinor: number }>({
     queryKey: ["vendeur-sales-today"],
-    queryFn: () => get<{ count: number; totalMinor: number }>("/api/sales?stats=today"),
+    queryFn: () => get<{ count: number; totalMinor: number }>("/api/sales?stats=today&mine=1"),
     enabled: !!me.data?.organization,
   });
   const salesList = useQuery<SaleRow[]>({
     queryKey: ["vendeur-sales-list"],
-    queryFn: () => get<SaleRow[]>("/api/sales?limit=30"),
+    queryFn: () => get<SaleRow[]>("/api/sales?limit=30&mine=1"),
+    enabled: !!me.data?.organization,
+  });
+  const performance = useQuery<{
+    revenue: number;
+    salesCount: number;
+    avgBasket: number;
+    productsSold: number;
+    voided: number;
+    refunded: number;
+    goalMinor: number;
+    goalAchieved: number;
+    goalReached: boolean;
+    period: string;
+  }>({
+    queryKey: ["vendeur-performance"],
+    queryFn: () => get<{
+    revenue: number;
+    salesCount: number;
+    avgBasket: number;
+    productsSold: number;
+    voided: number;
+    refunded: number;
+    goalMinor: number;
+    goalAchieved: number;
+    goalReached: boolean;
+    period: string;
+  }>("/api/me/performance"),
     enabled: !!me.data?.organization,
   });
   const customers = useQuery<CustomerRow[]>({
@@ -189,7 +217,9 @@ export default function VendeurPage() {
                   ? "Mes ventes"
                   : section === "clients"
                     ? "Clients"
-                    : (me.data.permissions ?? []).includes("products.view")
+                    : section === "performance"
+                      ? "Performance individuelle"
+                      : (me.data.permissions ?? []).includes("products.view")
                       ? "Catalogue"
                       : "Tableau de bord vendeur"}
             </h1>
@@ -302,6 +332,81 @@ export default function VendeurPage() {
                 )}
               </Card>
             </Reveal>
+          )}
+
+          {/* ============ SECTION : PERFORMANCE INDIVIDUELLE ============ */}
+          {section === "performance" && (
+            <>
+              <Reveal>
+                <Card title="Performance individuelle" subtitle="Vos chiffres sur le mois en cours." icon={Target}>
+                  <div className="grid grid-cols-2 gap-4">
+                    <Stat
+                      icon={Receipt}
+                      label="Ventes (mois)"
+                      value={String(performance.data?.salesCount ?? 0)}
+                      tone="primary"
+                    />
+                    <Stat
+                      icon={TrendingUp}
+                      label={`CA (${currency})`}
+                      value={formatAmount(performance.data?.revenue ?? 0, currency)}
+                      tone="warning"
+                    />
+                    <Stat
+                      icon={Package}
+                      label="Produits vendus"
+                      value={String(performance.data?.productsSold ?? 0)}
+                      tone="primary"
+                    />
+                    <Stat
+                      icon={Receipt}
+                      label="Panier moyen"
+                      value={formatAmount(performance.data?.avgBasket ?? 0, currency)}
+                      tone="primary"
+                    />
+                    <Stat
+                      icon={Target}
+                      label="Annulés / Retours"
+                      value={`${performance.data?.voided ?? 0} / ${performance.data?.refunded ?? 0}`}
+                      tone="primary"
+                    />
+                    <Stat
+                      icon={TrendingUp}
+                      label="Objectif mensuel"
+                      value={
+                        (performance.data?.goalMinor ?? 0) > 0
+                          ? `${performance.data?.goalAchieved ?? 0}%`
+                          : "Aucun"
+                      }
+                      tone={performance.data?.goalReached ? "primary" : "warning"}
+                    />
+                  </div>
+                </Card>
+              </Reveal>
+              {(performance.data?.goalMinor ?? 0) > 0 ? (
+                <Reveal delay={0.05}>
+                  <Card title="Progression de l'objectif" icon={Target}>
+                    <div className="mb-2 flex items-center justify-between text-sm font-semibold">
+                      <span>{formatAmount(performance.data?.revenue ?? 0, currency)}</span>
+                      <span className="text-muted-foreground">
+                        {formatAmount(performance.data?.goalMinor ?? 0, currency)}
+                      </span>
+                    </div>
+                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface-inset">
+                      <div
+                        className={`h-full rounded-full ${performance.data?.goalReached ? "bg-success" : "bg-primary"}`}
+                        style={{ width: `${Math.min(100, performance.data?.goalAchieved ?? 0)}%` }}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      {performance.data?.goalReached
+                        ? "Objectif atteint pour le mois en cours."
+                        : `${performance.data?.goalAchieved ?? 0}% de l'objectif réalisé.`}
+                    </p>
+                  </Card>
+                </Reveal>
+              ) : null}
+            </>
           )}
 
           {/* ============ SECTION : CLIENTS ============ */}

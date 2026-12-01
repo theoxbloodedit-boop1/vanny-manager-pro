@@ -341,14 +341,32 @@ export async function createSale(headers: Headers, raw: unknown) {
   });
 }
 
+/**
+ * Résout l'id du MEMBRE courant (sellerMemberId) dans l'org actif.
+ * Utilisé pour filtrer « mes ventes » et calculer la performance individuelle.
+ */
+async function myMemberId(userId: string, orgId: string): Promise<string> {
+  return withTenantDb(orgId, async (db) => {
+    const rows = await db
+      .select({ id: members.id })
+      .from(members)
+      .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+      .limit(1);
+    if (!rows[0]) throw new ApiError(403, "FORBIDDEN", "Vendeur non trouvé.");
+    return rows[0].id;
+  });
+}
+
 /** Recent sales history for the active org (optionally per branch). */
 export async function listSales(headers: Headers, query: URLSearchParams) {
-  const { orgId } = await requireActiveOrg(headers);
+  const { userId, orgId } = await requireActiveOrg(headers);
   const branchId = query.get("branchId");
+  const mine = query.get("mine") === "1";
   const today = query.get("today") === "1";
   const limit = Math.min(Math.max(parseInt(query.get("limit") ?? "30", 10) || 30, 1), 100);
   const conditions: SQL[] = [];
   if (branchId) conditions.push(eq(sales.branchId, branchId));
+  if (mine) conditions.push(eq(sales.sellerMemberId, await myMemberId(userId, orgId)));
   if (today) {
     const start = new Date();
     start.setHours(0, 0, 0, 0);
@@ -379,13 +397,15 @@ export async function listSales(headers: Headers, query: URLSearchParams) {
  * total amount sold (in minor units). Used by the owner's overview/CRM panel.
  */
 export async function salesTodayStats(headers: Headers, query: URLSearchParams) {
-  const { orgId } = await requireActiveOrg(headers);
+  const { userId, orgId } = await requireActiveOrg(headers);
   const branchId = query.get("branchId");
+  const mine = query.get("mine") === "1";
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   const where = and(
     gte(sales.createdAt, start),
     ...(branchId ? [eq(sales.branchId, branchId)] : []),
+    ...(mine ? [eq(sales.sellerMemberId, await myMemberId(userId, orgId))] : []),
   );
   const row = await withTenantDb(orgId, (db) =>
     db
@@ -398,6 +418,63 @@ export async function salesTodayStats(headers: Headers, query: URLSearchParams) 
   );
   const r = row[0] ?? { count: 0, totalMinor: 0 };
   return { count: Number(r.count), totalMinor: Number(r.totalMinor) };
+}
+
+/**
+ * TABLEAU DE BORD VENDEUR — performance individuelle du vendeur courant.
+ *
+ * Rend : CA total (ventes completed), ventes, panier moyen, produits vendus,
+ * annulations, remboursements, objectif de CA et taux de réalisation. L'objectif
+ * est un objectif de CHIFFRE D'AFFAIRES (jamais un bénéfice).
+ */
+export async function sellerPerformance(headers: Headers, query: URLSearchParams) {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  const memberId = await myMemberId(userId, orgId);
+  const branchId = query.get("branchId");
+  const period = query.get("period");
+  const bounds = periodStart(period);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "sales.view" });
+    const conds = [
+      eq(sales.orgId, orgId),
+      eq(sales.sellerMemberId, memberId),
+      eq(sales.status, "completed"),
+      ...(bounds ? [gte(sales.createdAt, bounds)] : []),
+      ...(branchId ? [eq(sales.branchId, branchId)] : []),
+    ];
+    const [ca, voided, refunded, productsRows, memberRow] = await Promise.all([
+      db.select({ total: sql<number>`coalesce(sum(${sales.totalMinor}), 0)::bigint`, count: sql<number>`count(*)::int` }).from(sales).where(and(...conds)),
+      db.select({ n: sql<number>`count(*)::int` }).from(sales).where(and(eq(sales.orgId, orgId), eq(sales.sellerMemberId, memberId), eq(sales.status, "voided"))),
+      db.select({ n: sql<number>`count(*)::int` }).from(sales).where(and(eq(sales.orgId, orgId), eq(sales.sellerMemberId, memberId), eq(sales.status, "refunded"))),
+      db.select({ qty: sql<number>`coalesce(sum(${salesItems.qty}), 0)::int` }).from(salesItems).innerJoin(sales, eq(salesItems.saleId, sales.id)).where(and(...conds)),
+      db.select({ goal: members.sellerGoalMinor }).from(members).where(eq(members.id, memberId)).limit(1),
+    ]);
+    const revenue = Number(ca[0]?.total ?? 0);
+    const saleCount = Number(ca[0]?.count ?? 0);
+    const goal = Number(memberRow[0]?.goal ?? 0);
+    return {
+      revenue,
+      salesCount: saleCount,
+      avgBasket: saleCount > 0 ? Math.round(revenue / saleCount) : 0,
+      productsSold: Number(productsRows[0]?.qty ?? 0),
+      voided: Number(voided[0]?.n ?? 0),
+      refunded: Number(refunded[0]?.n ?? 0),
+      goalMinor: goal,
+      goalAchieved: goal > 0 ? Math.round((revenue * 100) / goal) : null,
+      goalReached: goal > 0 ? revenue >= goal : null,
+      period: period ?? "all",
+    };
+  });
+}
+
+/** Début de période (jour/semaine/mois) pour la performance vendeur. */
+function periodStart(period: string | null): Date | null {
+  if (!period || period === "all") return null;
+  const now = new Date();
+  if (period === "day") { const d = new Date(now); d.setHours(0, 0, 0, 0); return d; }
+  if (period === "week") { const d = new Date(now); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - d.getDay()); return d; }
+  if (period === "month") { const d = new Date(now); d.setDate(1); d.setHours(0, 0, 0, 0); return d; }
+  return null;
 }
 
 /**
