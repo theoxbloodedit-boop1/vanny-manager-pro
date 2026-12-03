@@ -13,7 +13,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { obligationProgressPercent } from "@/lib/vault";
+import { obligationProgressPercent, vaultGoalProgressPercent } from "@/lib/vault";
 import { readApiResponse } from "@/lib/api-response";
 import {
   ApiErrorText,
@@ -44,6 +44,8 @@ interface VaultData {
     openObligationsUsdMinor: number;
     openObligationsCdfMinor: number;
     overdueObligations: number;
+    goalUsdMinor: number;
+    goalCdfMinor: number;
   };
   obligations: Array<{
     id: string;
@@ -188,6 +190,15 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
               tone={summary && summary.overdueObligations > 0 ? "warning" : "neutral"}
             />
           </div>
+
+          <VaultSavingsGoals
+            key={`${summary?.goalUsdMinor ?? 0}-${summary?.goalCdfMinor ?? 0}`}
+            balanceUsdMinor={summary?.balanceUsdMinor ?? 0}
+            balanceCdfMinor={summary?.balanceCdfMinor ?? 0}
+            goalUsdMinor={summary?.goalUsdMinor ?? 0}
+            goalCdfMinor={summary?.goalCdfMinor ?? 0}
+            canManage={canManage}
+          />
 
           <div className="grid gap-5 md:grid-cols-2">
             {/* Obligations */}
@@ -357,6 +368,94 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
         </>
       )}
     </div>
+  );
+}
+
+function VaultSavingsGoals({
+  balanceUsdMinor,
+  balanceCdfMinor,
+  goalUsdMinor,
+  goalCdfMinor,
+  canManage,
+}: {
+  balanceUsdMinor: number;
+  balanceCdfMinor: number;
+  goalUsdMinor: number;
+  goalCdfMinor: number;
+  canManage: boolean;
+}) {
+  const qc = useQueryClient();
+  const [goalUsd, setGoalUsd] = useState(goalUsdMinor ? String(goalUsdMinor / 100) : "");
+  const [goalCdf, setGoalCdf] = useState(goalCdfMinor ? String(goalCdfMinor / 100) : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  async function saveGoals() {
+    const usd = goalUsd.trim() === "" ? 0 : Number(goalUsd);
+    const cdf = goalCdf.trim() === "" ? 0 : Number(goalCdf);
+    if (!Number.isFinite(usd) || !Number.isFinite(cdf) || usd < 0 || cdf < 0) {
+      setError("Saisissez des objectifs valides ou laissez le champ vide pour désactiver l’objectif.");
+      return;
+    }
+    setBusy(true);
+    setError(undefined);
+    try {
+      const res = await fetch("/api/vault/goals", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goalUsdMinor: Math.round(usd * 100), goalCdfMinor: Math.round(cdf * 100) }),
+      });
+      await readApiResponse(res, "Enregistrement des objectifs impossible");
+      await qc.invalidateQueries({ queryKey: ["vault"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erreur lors de l’enregistrement des objectifs.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const goals = [
+    { currency: "USD", balance: balanceUsdMinor, goal: goalUsdMinor, value: goalUsd, setValue: setGoalUsd },
+    { currency: "CDF", balance: balanceCdfMinor, goal: goalCdfMinor, value: goalCdf, setValue: setGoalCdf },
+  ];
+
+  return (
+    <Card title="Objectifs d’épargne" icon={PiggyBank} subtitle="Le propriétaire fixe une cible; la progression compare le solde disponible à cette cible, séparément en USD et en CDF.">
+      <div className="grid gap-4 sm:grid-cols-2">
+        {goals.map((item) => {
+          const pct = vaultGoalProgressPercent(item.balance, item.goal);
+          return (
+            <div key={item.currency} className="space-y-2 rounded-control border border-border bg-surface-inset p-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-bold">Objectif {item.currency}</p>
+                {item.goal > 0 ? <span className="text-sm font-extrabold tabular-nums text-primary">{pct}%</span> : null}
+              </div>
+              {item.goal > 0 ? (
+                <>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-surface" role="progressbar" aria-label={`Progression de l’objectif ${item.currency}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, pct)}>
+                    <div className="h-full rounded-full bg-primary transition-[width] duration-300" style={{ width: `${Math.min(100, pct)}%` }} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">{money(item.balance, item.currency)} sur {money(item.goal, item.currency)}{pct > 100 ? ` · objectif dépassé de ${pct - 100}%` : ""}</p>
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">Aucun objectif défini pour l’instant.</p>
+              )}
+              {canManage && (
+                <Field label={`Objectif ${item.currency}`} hint="Montant cible; vide ou 0 pour désactiver.">
+                  <Input type="number" min={0} step="0.01" value={item.value} onChange={(event) => item.setValue(event.target.value)} placeholder={`Montant en ${item.currency}`} />
+                </Field>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {canManage ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+          <ApiErrorText error={error} />
+          <Button type="button" loading={busy} disabled={busy} onClick={() => void saveGoals()}>Enregistrer les objectifs</Button>
+        </div>
+      ) : <p className="mt-3 text-xs text-muted-foreground">Seul un membre autorisé peut modifier les objectifs d’épargne.</p>}
+    </Card>
   );
 }
 

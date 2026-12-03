@@ -21,6 +21,7 @@ import { eq, and, desc, sql } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { vaultEntries, vaultObligations } from "../db/schema/vault";
+import { organizations } from "../db/schema/org";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
@@ -54,6 +55,11 @@ const payBody = z.object({
   note: z.string().max(200).nullable().optional(),
 });
 
+const vaultGoalsBody = z.object({
+  goalUsdMinor: z.number().int().min(0).max(100_000_000_000),
+  goalCdfMinor: z.number().int().min(0).max(100_000_000_000),
+});
+
 export interface Obligation {
   id: string;
   title: string;
@@ -85,6 +91,8 @@ export interface VaultSummary {
   openObligationsUsdMinor: number;
   openObligationsCdfMinor: number;
   overdueObligations: number;
+  goalUsdMinor: number;
+  goalCdfMinor: number;
 }
 
 /** Read the vault summary + obligations + recent entries. */
@@ -94,7 +102,7 @@ export async function getVault(headers: Headers) {
     await authorize(db, { userId, permission: "vault.view" });
 
     // The feed is capped; the balance is not. Aggregate across the complete ledger.
-    const [entries, balanceRows, obligations] = await Promise.all([
+    const [entries, balanceRows, obligations, orgSettings] = await Promise.all([
       db
         .select({
           id: vaultEntries.id,
@@ -131,6 +139,14 @@ export async function getVault(headers: Headers) {
         })
         .from(vaultObligations)
         .orderBy(desc(vaultObligations.dueAt)),
+      db
+        .select({
+          goalUsdMinor: organizations.vaultGoalUsdMinor,
+          goalCdfMinor: organizations.vaultGoalCdfMinor,
+        })
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .limit(1),
     ]);
     const balanceUsd = Number(balanceRows.find((row) => row.currency === "USD")?.balanceMinor ?? 0);
     const balanceCdf = Number(balanceRows.find((row) => row.currency === "CDF")?.balanceMinor ?? 0);
@@ -157,10 +173,32 @@ export async function getVault(headers: Headers) {
         openObligationsUsdMinor: openUsd,
         openObligationsCdfMinor: openCdf,
         overdueObligations: overdue,
+        goalUsdMinor: Number(orgSettings[0]?.goalUsdMinor ?? 0),
+        goalCdfMinor: Number(orgSettings[0]?.goalCdfMinor ?? 0),
       } as VaultSummary,
       obligations: obligations as Obligation[],
       entries: entries as VaultEntry[],
     };
+  });
+}
+
+/** Update the owner's per-currency savings targets. Zero clears that target. */
+export async function updateVaultGoals(headers: Headers, raw: unknown) {
+  const body = vaultGoalsBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "vault.manage" });
+    const rows = await db
+      .update(organizations)
+      .set({
+        vaultGoalUsdMinor: body.goalUsdMinor,
+        vaultGoalCdfMinor: body.goalCdfMinor,
+        updatedAt: new Date(),
+      })
+      .where(eq(organizations.id, orgId))
+      .returning({ id: organizations.id });
+    if (!rows.length) throw new ApiError(404, "NOT_FOUND", "Organisation introuvable.");
+    return { goalUsdMinor: body.goalUsdMinor, goalCdfMinor: body.goalCdfMinor };
   });
 }
 

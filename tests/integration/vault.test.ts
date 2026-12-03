@@ -11,6 +11,7 @@ import {
   depositToVault,
   getVault,
   payObligation,
+  updateVaultGoals,
   withdrawFromVault,
 } from "../../src/server/vault";
 import { takeCapturedMails } from "../../src/server/email";
@@ -97,6 +98,13 @@ describe("coffre-fort (ADR-0022)", () => {
     await depositToVault(owner.headers, { amountMinor: 10000, currency: "USD", note: "caisse" });
     const vault = await getVault(owner.headers);
     expect(vault.summary.balanceUsdMinor).toBe(10000);
+  });
+
+  it("owner can save separate USD/CDF savings goals and read them with the balances", async () => {
+    await updateVaultGoals(owner.headers, { goalUsdMinor: 50000, goalCdfMinor: 120000 });
+    const vault = await getVault(owner.headers);
+    expect(vault.summary.goalUsdMinor).toBe(50000);
+    expect(vault.summary.goalCdfMinor).toBe(120000);
   });
 
   it("withdrawal fails closed when balance is insufficient", async () => {
@@ -205,6 +213,9 @@ describe("coffre-fort (ADR-0022)", () => {
     // And cannot deposit.
     await expect(
       depositToVault(cashier.headers, { amountMinor: 100, currency: "USD", note: null }),
+    ).rejects.toThrow();
+    await expect(
+      updateVaultGoals(cashier.headers, { goalUsdMinor: 1000, goalCdfMinor: 0 }),
     ).rejects.toThrow();
   });
 

@@ -7,6 +7,7 @@ import {
   uniqueIndex,
   index,
   integer,
+  bigint,
   jsonb,
 } from "drizzle-orm/pg-core";
 import { businessSectorEnum, currencyEnum } from "./enums";
@@ -56,6 +57,9 @@ export const organizations = pgTable(
      * accent. Validated app-side; unknown → theme accent (fail-closed).
      */
     brandColor: text("brand_color"),
+    /** Per-currency targets for the vault savings progress (minor units). */
+    vaultGoalUsdMinor: bigint("vault_goal_usd_minor", { mode: "number" }).notNull().default(0),
+    vaultGoalCdfMinor: bigint("vault_goal_cdf_minor", { mode: "number" }).notNull().default(0),
     settings: jsonb("settings").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
