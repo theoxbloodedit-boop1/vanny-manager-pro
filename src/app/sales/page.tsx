@@ -48,7 +48,7 @@ import {
   buildTicket,
   type PrinterDevice,
 } from "@/lib/printer";
-import { buildInvoicePdf, downloadInvoicePdf, shareInvoicePdf, type InvoiceData } from "@/lib/invoice";
+import { buildInvoicePdf, shareInvoicePdf, type InvoiceData } from "@/lib/invoice";
 import { readApiResponse } from "@/lib/api-response";
 import { removeSyncedSale } from "@/lib/sales-queue";
 import { findBarcodeMatch } from "@/lib/barcode-match";
@@ -56,7 +56,6 @@ import { findBarcodeMatch } from "@/lib/barcode-match";
 interface Branch {
   id: string;
   name: string;
-  phone?: string | null;
 }
 interface Product {
   id: string;
@@ -265,16 +264,9 @@ export default function SalesPage() {
     mutationFn: async () => flushQueue(),
   });
 
-  const me = useQuery<{
-    user?: { name?: string };
-    organization?: { name?: string; brandName?: string | null; logoUrl?: string | null; brandColor?: string | null } | null;
-  }>({
+  const me = useQuery<{ user?: { name?: string } }>({
     queryKey: ["me"],
-    queryFn: () => getJson("/api/me"),
-  });
-  const invoiceBranding = useQuery<{ invoiceSignatureUrl: string | null; invoicePhone: string | null }>({
-    queryKey: ["invoice-branding"],
-    queryFn: () => getJson("/api/org/branding"),
+    queryFn: () => getJson<{ user?: { name?: string } }>("/api/me"),
   });
   const sellerName = me.data?.user?.name ?? "Vendeur";
   const branches = useQuery<Branch[]>({
@@ -492,7 +484,7 @@ export default function SalesPage() {
         throw e;
       }
     },
-    onSuccess: async (result) => {
+    onSuccess: async () => {
       checkoutIdempotencyKey.current = null;
       const sold = cart;
       const soldCustomer = customerName;
@@ -505,13 +497,11 @@ export default function SalesPage() {
       qc.invalidateQueries({ queryKey: ["sales"] });
       qc.invalidateQueries({ queryKey: ["customers"] });
       qc.invalidateQueries({ queryKey: ["products"] });
-      // Génère une facture moderne avec la marque, la signature et le numéro boutique.
-      const selectedBranch = branches.data?.find((b) => b.id === branchId);
-      const invoicePhone = selectedBranch?.phone || invoiceBranding.data?.invoicePhone;
+      // Génère automatiquement la facture PDF de la vente.
+      const branchName = branches.data?.find((b) => b.id === branchId)?.name ?? "";
       const invoiceData: InvoiceData = {
-        orgName: me.data?.organization?.brandName || me.data?.organization?.name || "VANNY",
-        branchName: selectedBranch?.name ?? "Point de vente",
-        ...(invoicePhone ? { branchPhone: invoicePhone } : {}),
+        orgName: "VANNY",
+        branchName,
         customerName: soldCustomer,
         customerPhone: soldCustomerPhone,
         sellerName,
@@ -524,13 +514,9 @@ export default function SalesPage() {
         })),
         totalMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0),
         discountMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0) - paidMinor,
-        ...("saleId" in result && result.saleId ? { saleId: result.saleId } : {}),
         dateLabel: new Date().toLocaleString("fr-FR"),
-        ...(me.data?.organization?.logoUrl ? { logoDataUrl: me.data.organization.logoUrl } : {}),
-        ...(invoiceBranding.data?.invoiceSignatureUrl ? { signatureDataUrl: invoiceBranding.data.invoiceSignatureUrl } : {}),
-        ...(me.data?.organization?.brandColor ? { brandColor: me.data.organization.brandColor } : {}),
       };
-      const pdf = await buildInvoicePdf(invoiceData);
+      const pdf = buildInvoicePdf(invoiceData);
       setLastInvoice({ data: invoiceData, pdf });
       // Imprimante : ticket automatique si connectée.
       if (printer && sold.length > 0) {
@@ -927,13 +913,10 @@ export default function SalesPage() {
                         onClick={async () => {
                           setSendingInvoice(true);
                           try {
-                            const reference = lastInvoice.data.saleId?.slice(0, 8).toUpperCase() || "VANNY";
-                            const amount = lastInvoice.data.totalMinor - (lastInvoice.data.discountMinor ?? 0);
                             await shareInvoicePdf(
                               lastInvoice.pdf,
                               lastInvoice.data.customerPhone,
-                              `Bonjour ${lastInvoice.data.customerName}, voici votre facture ${reference} de ${new Intl.NumberFormat("fr-FR").format(amount)} ${lastInvoice.data.currency} — ${lastInvoice.data.orgName}.`,
-                              `facture-${reference.toLowerCase()}.pdf`,
+                              `Facture VANNY — ${lastInvoice.data.customerName} — total ${lastInvoice.data.totalMinor} ${lastInvoice.data.currency}`,
                             );
                           } finally {
                             setSendingInvoice(false);
@@ -945,15 +928,17 @@ export default function SalesPage() {
                       <Button
                         variant="outline"
                         onClick={() => {
-                          const reference = lastInvoice.data.saleId?.slice(0, 8).toLowerCase() || "vanny";
-                          downloadInvoicePdf(lastInvoice.pdf, `facture-${reference}.pdf`);
+                          const url = URL.createObjectURL(lastInvoice.pdf);
+                          const a = document.createElement("a");
+                          a.href = url;
+                          a.download = "facture.pdf";
+                          a.click();
+                          setTimeout(() => URL.revokeObjectURL(url), 1000);
                         }}
                       >
                         <FileText className="size-4" /> Télécharger
                       </Button>
                     </div>
-                    <p className="text-xs leading-5 text-muted-foreground">Sur un téléphone compatible, le PDF peut être partagé directement vers WhatsApp. Sinon, le PDF est téléchargé et WhatsApp s’ouvre : joignez-y le fichier téléchargé.</p>
-                    {!lastInvoice.data.branchPhone && <p className="text-xs font-semibold text-warning">Ajoutez le numéro de la boutique dans Administration → Identité pour l’imprimer sur les prochaines factures.</p>}
                   </div>
                 )}
               </div>

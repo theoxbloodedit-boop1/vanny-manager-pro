@@ -1,11 +1,19 @@
 /**
- * Facture PDF + partage WhatsApp.
+ * Facture PDF + partage WhatsApp (ADR — vente complète).
  *
- * WhatsApp ne permet pas de joindre un PDF avec un simple lien wa.me : sur
- * mobile, on privilégie le partage natif du fichier; ailleurs, on télécharge
- * le PDF puis on ouvre le chat WhatsApp prérempli pour que le vendeur joigne
- * le fichier téléchargé.
+ * - `buildInvoicePdf()` construit un PDF de facture (jspdf) a partir des
+ *   coordonnees de la vente : etablissement, succursale, client, lignes,
+ *   total, devise, vendeur.
+ * - `shareInvoicePdf()` partage le PDF vers WhatsApp via la Web Share API
+ *   (Android/iOS : ouverture du mode de partage du systeme, l'utilisateur
+ *   choisit WhatsApp et le PDF est attache). Fallback : telechargement du
+ *   PDF + ouverture de wa.me avec un message pre-rempli.
+ *
+ * Note : wa.me ne permet pas d'attacher un fichier via un lien ; la Web Share
+ * API est la seule voie honnete pour envoyer le PDF par WhatsApp sans
+ * compte API WhatsApp Business.
  */
+
 import { jsPDF } from "jspdf";
 
 export interface InvoiceLine {
@@ -17,7 +25,6 @@ export interface InvoiceLine {
 export interface InvoiceData {
   orgName: string;
   branchName: string;
-  branchPhone?: string | null;
   customerName: string;
   customerPhone?: string | null;
   sellerName: string;
@@ -25,299 +32,183 @@ export interface InvoiceData {
   paymentMethod: string;
   lines: InvoiceLine[];
   totalMinor: number;
-  /** Remise en minor units (0 = aucune). */
+  /** Remise en minor units (0 = aucune). Le montant payé = total - remise. */
   discountMinor?: number;
   saleId?: string;
   dateLabel: string;
-  logoDataUrl?: string | null;
-  signatureDataUrl?: string | null;
-  brandColor?: string | null;
 }
 
 const PAYMENT_LABELS: Record<string, string> = {
   cash: "Payé en espèces",
-  card: "Payé par carte / mobile money",
-  credit: "Vente à crédit — solde à régler",
-  transfer: "Payé par virement",
+  card: "Payé par carte",
+  credit: "Crédit (à régler)",
+  transfer: "Virement",
 };
 
 function formatMoney(minor: number, currency: "USD" | "CDF"): string {
   return `${new Intl.NumberFormat("fr-FR").format(minor)} ${currency}`;
 }
 
-function hexColor(hex: string | null | undefined, fallback: [number, number, number]): [number, number, number] {
-  if (!hex || !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) return fallback;
-  const value = hex.length === 4
-    ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
-    : hex;
-  return [1, 3, 5].map((i) => parseInt(value.slice(i, i + 2), 16)) as [number, number, number];
-}
-
-async function rasterizeImage(dataUrl: string | null | undefined): Promise<string | null | undefined> {
-  if (!dataUrl || /^data:image\/(png|jpeg|jpg);base64,/i.test(dataUrl) || typeof Image === "undefined") return dataUrl;
-  return new Promise((resolve) => {
-    const image = new Image();
-    image.onload = () => {
-      try {
-        const scale = Math.min(1, 600 / Math.max(image.naturalWidth, image.naturalHeight));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-        const context = canvas.getContext("2d");
-        if (!context) return resolve(dataUrl);
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/png"));
-      } catch {
-        resolve(dataUrl);
-      }
-    };
-    image.onerror = () => resolve(dataUrl);
-    image.src = dataUrl;
-  });
-}
-
-function addImageIfSupported(doc: jsPDF, dataUrl: string | null | undefined, x: number, y: number, w: number, h: number) {
-  if (!dataUrl) return;
-  const match = /^data:image\/(png|jpeg|jpg);base64,/i.exec(dataUrl);
-  if (!match) return;
-  try {
-    doc.addImage(dataUrl, match[1]!.toLowerCase() === "png" ? "PNG" : "JPEG", x, y, w, h, undefined, "FAST");
-  } catch {
-    // Un logo endommagé ou incompatible ne doit jamais empêcher la vente.
-  }
-}
-
-/** Construit une facture A4 claire, paginée et personnalisée pour la boutique. */
-export async function buildInvoicePdf(data: InvoiceData): Promise<Blob> {
-  const [logoDataUrl, signatureDataUrl] = await Promise.all([
-    rasterizeImage(data.logoDataUrl),
-    rasterizeImage(data.signatureDataUrl),
-  ]);
-  const invoice = { ...data, logoDataUrl, signatureDataUrl };
+/** Construit le blob PDF de la facture. */
+export function buildInvoicePdf(data: InvoiceData): Blob {
   const doc = new jsPDF({ unit: "pt", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
-  const pageH = doc.internal.pageSize.getHeight();
-  const margin = 42;
+  const margin = 40;
   const right = pageW - margin;
-  const accent = hexColor(data.brandColor, [37, 99, 235]);
-  const ink: [number, number, number] = [24, 35, 55];
-  const muted: [number, number, number] = [102, 115, 134];
-  const pale: [number, number, number] = [242, 246, 252];
-  let cursor = 0;
 
-  const drawTableHead = (y: number) => {
-    doc.setFillColor(...pale);
-    doc.roundedRect(margin, y - 17, pageW - margin * 2, 29, 6, 6, "F");
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.setTextColor(...muted);
-    doc.text("ARTICLE", margin + 12, y);
-    doc.text("QTÉ", 341, y, { align: "right" });
-    doc.text("PRIX UNIT. ", 435, y, { align: "right" });
-    doc.text("TOTAL", right - 10, y, { align: "right" });
-    doc.setTextColor(...ink);
-  };
-
-  const drawHeader = (continued = false) => {
-    doc.setFillColor(...ink);
-    doc.roundedRect(margin, 34, pageW - margin * 2, continued ? 68 : 116, 12, 12, "F");
-    doc.setFillColor(...accent);
-    doc.roundedRect(margin, 34, 7, continued ? 68 : 116, 3, 3, "F");
-    if (!continued) {
-      if (invoice.logoDataUrl) {
-        doc.setFillColor(255, 255, 255);
-        doc.roundedRect(margin + 16, 47, 62, 62, 8, 8, "F");
-        addImageIfSupported(doc, invoice.logoDataUrl, margin + 21, 52, 52, 52);
-      }
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(20);
-      doc.setTextColor(255, 255, 255);
-      doc.text(data.orgName || "VANNY", margin + (invoice.logoDataUrl ? 88 : 22), 67, { maxWidth: 265 });
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
-      doc.setTextColor(207, 216, 230);
-      doc.text(data.branchName ? `BOUTIQUE · ${data.branchName}` : "FACTURE CLIENT", margin + (invoice.logoDataUrl ? 88 : 22), 86, { maxWidth: 270 });
-      doc.text(`Tél. boutique · ${data.branchPhone || "à renseigner"}`, margin + (invoice.logoDataUrl ? 88 : 22), 102, { maxWidth: 270 });
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(11);
-      doc.setTextColor(255, 255, 255);
-      doc.text("FACTURE", right - 18, 62, { align: "right" });
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
-      doc.setTextColor(207, 216, 230);
-      doc.text(data.saleId ? `Réf. ${data.saleId.slice(0, 12).toUpperCase()}` : "Reçu de vente", right - 18, 81, { align: "right" });
-      doc.text(data.dateLabel, right - 18, 98, { align: "right" });
-      cursor = 174;
-    } else {
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(11);
-      doc.setTextColor(255, 255, 255);
-      doc.text(`${data.orgName || "VANNY"} · FACTURE (suite)`, margin + 20, 74);
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(9);
-      doc.setTextColor(207, 216, 230);
-      doc.text(data.saleId ? `Réf. ${data.saleId.slice(0, 12).toUpperCase()}` : data.dateLabel, right - 18, 74, { align: "right" });
-      cursor = 124;
-    }
-  };
-
-  const drawFooter = () => {
-    const pageCount = doc.getNumberOfPages();
-    for (let page = 1; page <= pageCount; page++) {
-      doc.setPage(page);
-      doc.setDrawColor(225, 230, 238);
-      doc.line(margin, pageH - 38, right, pageH - 38);
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(8);
-      doc.setTextColor(...muted);
-      doc.text("Merci de votre confiance · Facture générée par VANNY MANAGER PRO", margin, pageH - 23);
-      doc.text(`${page} / ${pageCount}`, right, pageH - 23, { align: "right" });
-    }
-  };
-
-  drawHeader();
-  // Informations de facturation
-  const infoY = cursor;
-  doc.setFillColor(...pale);
-  doc.roundedRect(margin, infoY, pageW - margin * 2, 76, 8, 8, "F");
+  // En-tete : etablissement + facture.
   doc.setFont("helvetica", "bold");
-  doc.setFontSize(8);
-  doc.setTextColor(...muted);
-  doc.text("FACTURÉ À", margin + 14, infoY + 18);
-  doc.text("DÉTAILS DE LA VENTE", 330, infoY + 18);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(11);
-  doc.setTextColor(...ink);
-  doc.text(data.customerName || "Client", margin + 14, infoY + 37, { maxWidth: 230 });
+  doc.setFontSize(18);
+  doc.text(data.orgName, margin, margin);
   doc.setFont("helvetica", "normal");
-  doc.setFontSize(9);
-  doc.setTextColor(...muted);
-  if (data.customerPhone) doc.text(data.customerPhone, margin + 14, infoY + 55, { maxWidth: 230 });
-  doc.setTextColor(...ink);
-  doc.text(`Vendeur · ${data.sellerName || "Équipe boutique"}`, 330, infoY + 38, { maxWidth: right - 340 });
-  doc.text(PAYMENT_LABELS[data.paymentMethod] ?? data.paymentMethod, 330, infoY + 55, { maxWidth: right - 340 });
+  doc.setFontSize(10);
+  doc.setTextColor(110);
+  doc.text("FACTURE", right, margin, { align: "right" });
 
-  cursor = infoY + 105;
-  drawTableHead(cursor);
-  cursor += 25;
+  doc.setTextColor(0);
+  doc.setFontSize(10);
+  const y = margin + 22;
+  doc.text(`Succursal : ${data.branchName}`, margin, y);
+  doc.text(`Date : ${data.dateLabel}`, margin, y + 14);
+  if (data.saleId) doc.text(`Réf : ${data.saleId}`, margin, y + 28);
+  doc.text(`Client : ${data.customerName}`, right, y, { align: "right" });
+  if (data.customerPhone) {
+    doc.text(`Tél : ${data.customerPhone}`, right, y + 14, { align: "right" });
+  }
+  doc.text(`Vendeur : ${data.sellerName}`, right, y + 28, { align: "right" });
+
+  // Séparateur.
+  doc.setDrawColor(200);
+  doc.line(margin, y + 42, right, y + 42);
+
+  // Tableau des lignes.
+  let cursor = y + 60;
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(10);
+  doc.text("Article", margin, cursor);
+  doc.text("Qté", margin + 160, cursor);
+  doc.text("Prix unitaire", margin + 230, cursor);
+  doc.text("Total", right, cursor, { align: "right" });
+
+  cursor += 16;
   doc.setFont("helvetica", "normal");
-  doc.setFontSize(9);
-  data.lines.forEach((line) => {
-    const nameLines = doc.splitTextToSize(line.name || "Article", 248) as string[];
-    const rowHeight = Math.max(25, nameLines.length * 12 + 12);
-    if (cursor + rowHeight > pageH - 100) {
-      doc.addPage();
-      drawHeader(true);
-      drawTableHead(cursor);
-      cursor += 25;
-    }
-    doc.setTextColor(...ink);
-    doc.setFont("helvetica", "bold");
-    doc.text(nameLines, margin + 12, cursor, { lineHeightFactor: 1.2 });
-    doc.setFont("helvetica", "normal");
-    doc.setTextColor(...muted);
-    doc.text(String(line.qty), 341, cursor, { align: "right" });
-    doc.setTextColor(...ink);
-    doc.text(formatMoney(line.unitPriceMinor, data.currency), 435, cursor, { align: "right" });
-    doc.setFont("helvetica", "bold");
-    doc.text(formatMoney(line.qty * line.unitPriceMinor, data.currency), right - 10, cursor, { align: "right" });
-    cursor += rowHeight;
-    doc.setDrawColor(233, 237, 243);
-    doc.line(margin + 10, cursor - 5, right - 10, cursor - 5);
+  for (const line of data.lines) {
+    // Découpage du nom si trop long.
+    const nameLines = doc.splitTextToSize(line.name, 150);
+    doc.text(nameLines[0] ?? line.name, margin, cursor);
+    doc.text(String(line.qty), margin + 160, cursor);
+    doc.text(formatMoney(line.unitPriceMinor, data.currency), margin + 230, cursor);
+    doc.text(
+      formatMoney(line.qty * line.unitPriceMinor, data.currency),
+      right,
+      cursor,
+      { align: "right" },
+    );
+    if (nameLines.length > 1) cursor += 14;
+    cursor += 16;
+  }
+
+  // Total.
+  cursor += 8;
+  doc.setDrawColor(200);
+  doc.line(margin, cursor - 8, right, cursor - 8);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(12);
+  doc.text("TOTAL", margin, cursor);
+  doc.text(formatMoney(data.totalMinor, data.currency), right, cursor, {
+    align: "right",
   });
 
-  const discount = Math.max(0, data.discountMinor ?? 0);
-  const totalDue = Math.max(0, data.totalMinor - discount);
-  if (cursor + 125 > pageH - 60) {
-    doc.addPage();
-    drawHeader(true);
-  }
-  cursor += 14;
-  const totalBoxY = cursor;
-  doc.setFillColor(...pale);
-  doc.roundedRect(330, totalBoxY, right - 330, discount > 0 ? 91 : 66, 8, 8, "F");
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(9);
-  doc.setTextColor(...muted);
-  doc.text("Sous-total", 344, totalBoxY + 21);
-  doc.text(formatMoney(data.totalMinor, data.currency), right - 12, totalBoxY + 21, { align: "right" });
+  // Remise + montant payé (le montant payé = total - remise).
+  const discount = data.discountMinor ?? 0;
   if (discount > 0) {
-    doc.text("Remise", 344, totalBoxY + 42);
-    doc.setTextColor(...accent);
-    doc.text(`− ${formatMoney(discount, data.currency)}`, right - 12, totalBoxY + 42, { align: "right" });
+    cursor += 18;
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(11);
+    doc.setTextColor(150);
+    doc.text("Remise", margin, cursor);
+    doc.text(`- ${formatMoney(discount, data.currency)}`, right, cursor, {
+      align: "right",
+    });
+    doc.setTextColor(0);
+    cursor += 18;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    doc.text("MONTANT PAYÉ", margin, cursor);
+    doc.text(
+      formatMoney(data.totalMinor - discount, data.currency),
+      right,
+      cursor,
+      { align: "right" },
+    );
   }
-  doc.setTextColor(...ink);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(11);
-  doc.text(data.paymentMethod === "credit" ? "RESTE À RÉGLER" : "TOTAL À PAYER", 344, totalBoxY + (discount > 0 ? 70 : 47));
-  doc.setTextColor(...accent);
-  doc.setFontSize(12);
-  doc.text(formatMoney(totalDue, data.currency), right - 12, totalBoxY + (discount > 0 ? 70 : 47), { align: "right" });
 
-  // Signature facultative configurée par le propriétaire.
-  const signatureY = totalBoxY + (discount > 0 ? 106 : 82);
-  const needsSignaturePage = signatureY + 66 > pageH - 55;
-  if (needsSignaturePage) {
-    doc.addPage();
-    drawHeader(true);
-  }
-  const finalSignatureY = needsSignaturePage ? 150 : signatureY;
-  doc.setDrawColor(210, 218, 230);
-  doc.roundedRect(margin, finalSignatureY, 180, 66, 6, 6, "S");
+  // Paiement.
+  cursor += 22;
   doc.setFont("helvetica", "normal");
-  doc.setFontSize(8);
-  doc.setTextColor(...muted);
-  doc.text("SIGNATURE / CACHET", margin + 10, finalSignatureY + 13);
-  if (invoice.signatureDataUrl) {
-    addImageIfSupported(doc, invoice.signatureDataUrl, margin + 10, finalSignatureY + 17, 155, 40);
-  } else {
-    doc.setDrawColor(185, 195, 210);
-    doc.line(margin + 12, finalSignatureY + 51, margin + 166, finalSignatureY + 51);
-  }
-  drawFooter();
+  doc.setFontSize(10);
+  doc.text(
+    PAYMENT_LABELS[data.paymentMethod] ?? data.paymentMethod,
+    margin,
+    cursor,
+  );
+
+  // Pied.
+  doc.setTextColor(110);
+  doc.setFontSize(9);
+  doc.text(
+    "Merci de votre confiance. Cette facture a été générée par VANNY MANAGER PRO.",
+    margin,
+    doc.internal.pageSize.getHeight() - 30,
+  );
+
   return doc.output("blob");
 }
 
-export function downloadInvoicePdf(pdf: Blob, fileName = "facture-vanny.pdf") {
-  const url = URL.createObjectURL(pdf);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
-
-/** Partage natif du PDF, sinon téléchargement + ouverture du chat WhatsApp. */
+/**
+ * Partage le PDF vers WhatsApp.
+ * - Web Share API : ouvre le sélecteur de partage du système ; l'utilisateur
+ *   choisit WhatsApp et le PDF est attaché (Android/iOS).
+ * - Fallback : télécharge le PDF et ouvre wa.me avec un message pré-rempli.
+ */
 export async function shareInvoicePdf(
   pdf: Blob,
   phone: string | null | undefined,
   message: string,
-  fileName = "facture-vanny.pdf",
 ): Promise<"shared" | "downloaded"> {
-  if (typeof File !== "undefined") {
-    const file = new File([pdf], fileName, { type: "application/pdf" });
-    if (
-      typeof navigator !== "undefined" &&
-      typeof navigator.share === "function" &&
-      navigator.canShare &&
-      navigator.canShare({ files: [file] })
-    ) {
-      try {
-        await navigator.share({ files: [file], title: "Facture boutique", text: message });
-        return "shared";
-      } catch {
-        // Annulation ou partage non disponible : on passe au téléchargement.
-      }
+  const file = new File([pdf], "facture.pdf", { type: "application/pdf" });
+
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.share === "function" &&
+    navigator.canShare &&
+    navigator.canShare({ files: [file] })
+  ) {
+    try {
+      await navigator.share({ files: [file], title: "Facture", text: message });
+      return "shared";
+    } catch {
+      // L'utilisateur a annulé ou le partage a échoué → fallback.
     }
   }
 
-  downloadInvoicePdf(pdf, fileName);
+  // Fallback : téléchargement + wa.me.
+  const url = URL.createObjectURL(pdf);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "facture.pdf";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+
   if (phone) {
     const digits = phone.replace(/[^\d]/g, "");
     if (digits) {
-      window.open(`https://wa.me/${digits}?text=${encodeURIComponent(message)}`, "_blank", "noopener,noreferrer");
+      window.open(
+        `https://wa.me/${digits}?text=${encodeURIComponent(message)}`,
+        "_blank",
+      );
     }
   }
   return "downloaded";
