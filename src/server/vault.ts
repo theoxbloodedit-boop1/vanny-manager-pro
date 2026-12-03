@@ -30,7 +30,7 @@ const currencyEnum = z.enum(["USD", "CDF"]);
 const obligationBody = z.object({
   title: z.string().min(1).max(120),
   kind: z.enum(["expense", "rent", "invoice", "tax"]).optional(),
-  amountMinor: z.number().int().min(0).max(100_000_000_000),
+  amountMinor: z.number().int().min(1).max(100_000_000_000),
   currency: currencyEnum,
   dueAt: z.string().datetime().nullable().optional(),
   note: z.string().max(200).nullable().optional(),
@@ -93,46 +93,47 @@ export async function getVault(headers: Headers) {
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "vault.view" });
 
-    const entries = await db
-      .select({
-        id: vaultEntries.id,
-        kind: vaultEntries.kind,
-        amountMinor: vaultEntries.amountMinor,
-        currency: vaultEntries.currency,
-        obligationId: vaultEntries.obligationId,
-        note: vaultEntries.note,
-        createdAt: vaultEntries.createdAt,
-      })
-      .from(vaultEntries)
-      .orderBy(desc(vaultEntries.createdAt))
-      .limit(100);
-
-    const obligations = await db
-      .select({
-        id: vaultObligations.id,
-        title: vaultObligations.title,
-        kind: vaultObligations.kind,
-        amountMinor: vaultObligations.amountMinor,
-        currency: vaultObligations.currency,
-        dueAt: vaultObligations.dueAt,
-        paidMinor: vaultObligations.paidMinor,
-        status: vaultObligations.status,
-        note: vaultObligations.note,
-        createdAt: vaultObligations.createdAt,
-        updatedAt: vaultObligations.updatedAt,
-      })
-      .from(vaultObligations)
-      .orderBy(desc(vaultObligations.dueAt));
-
-    // Derived balances.
-    let balanceUsd = 0;
-    let balanceCdf = 0;
-    for (const e of entries) {
-      const signed =
-        e.kind === "deposit" ? e.amountMinor : -e.amountMinor;
-      if (e.currency === "USD") balanceUsd += signed;
-      else balanceCdf += signed;
-    }
+    // The feed is capped; the balance is not. Aggregate across the complete ledger.
+    const [entries, balanceRows, obligations] = await Promise.all([
+      db
+        .select({
+          id: vaultEntries.id,
+          kind: vaultEntries.kind,
+          amountMinor: vaultEntries.amountMinor,
+          currency: vaultEntries.currency,
+          obligationId: vaultEntries.obligationId,
+          note: vaultEntries.note,
+          createdAt: vaultEntries.createdAt,
+        })
+        .from(vaultEntries)
+        .orderBy(desc(vaultEntries.createdAt))
+        .limit(100),
+      db
+        .select({
+          currency: vaultEntries.currency,
+          balanceMinor: sql<number>`coalesce(sum(case when ${vaultEntries.kind} = 'deposit' then ${vaultEntries.amountMinor} else -${vaultEntries.amountMinor} end), 0)::bigint`,
+        })
+        .from(vaultEntries)
+        .groupBy(vaultEntries.currency),
+      db
+        .select({
+          id: vaultObligations.id,
+          title: vaultObligations.title,
+          kind: vaultObligations.kind,
+          amountMinor: vaultObligations.amountMinor,
+          currency: vaultObligations.currency,
+          dueAt: vaultObligations.dueAt,
+          paidMinor: vaultObligations.paidMinor,
+          status: vaultObligations.status,
+          note: vaultObligations.note,
+          createdAt: vaultObligations.createdAt,
+          updatedAt: vaultObligations.updatedAt,
+        })
+        .from(vaultObligations)
+        .orderBy(desc(vaultObligations.dueAt)),
+    ]);
+    const balanceUsd = Number(balanceRows.find((row) => row.currency === "USD")?.balanceMinor ?? 0);
+    const balanceCdf = Number(balanceRows.find((row) => row.currency === "CDF")?.balanceMinor ?? 0);
 
     let openObligations = 0;
     let openUsd = 0;
@@ -161,6 +162,31 @@ export async function getVault(headers: Headers) {
       entries: entries as VaultEntry[],
     };
   });
+}
+
+/** Serialize money-out operations per tenant wallet currency. */
+async function lockVaultCurrency(
+  db: import("../db/tenant").TenantDb,
+  orgId: string,
+  currency: "USD" | "CDF",
+): Promise<void> {
+  await db.execute(
+    sql`select pg_advisory_xact_lock(hashtext('vanny-vault:' || ${orgId} || ':' || ${currency}))`,
+  );
+}
+
+async function getVaultBalance(
+  db: import("../db/tenant").TenantDb,
+  orgId: string,
+  currency: "USD" | "CDF",
+): Promise<number> {
+  const rows = await db
+    .select({
+      balanceMinor: sql<number>`coalesce(sum(case when ${vaultEntries.kind} = 'deposit' then ${vaultEntries.amountMinor} else -${vaultEntries.amountMinor} end), 0)::bigint`,
+    })
+    .from(vaultEntries)
+    .where(and(eq(vaultEntries.orgId, orgId), eq(vaultEntries.currency, currency)));
+  return Number(rows[0]?.balanceMinor ?? 0);
 }
 
 /** Create an obligation (facture, loyer, ...). */
@@ -257,17 +283,9 @@ export async function withdrawFromVault(headers: Headers, raw: unknown) {
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "vault.deposit" });
 
-    // Fail-closed: cannot withdraw more than the available balance of that
-    // currency (balance is derived, so we recompute it).
-    const entries = await db
-      .select({ kind: vaultEntries.kind, amountMinor: vaultEntries.amountMinor, currency: vaultEntries.currency })
-      .from(vaultEntries)
-      .where(eq(vaultEntries.orgId, orgId));
-    let balance = 0;
-    for (const e of entries) {
-      if (e.currency !== body.currency) continue;
-      balance += e.kind === "deposit" ? e.amountMinor : -e.amountMinor;
-    }
+    // Serialize with other money-out operations so a balance cannot be spent twice.
+    await lockVaultCurrency(db, orgId, body.currency);
+    const balance = await getVaultBalance(db, orgId, body.currency);
     if (body.amountMinor > balance) {
       throw new ApiError(
         400,
@@ -298,6 +316,18 @@ export async function payObligation(headers: Headers, raw: unknown) {
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "vault.deposit" });
 
+    // Lock wallet first (same order as withdrawals), then lock the obligation
+    // row to serialize concurrent payments against its remaining amount.
+    const preliminary = await db
+      .select({ currency: vaultObligations.currency })
+      .from(vaultObligations)
+      .where(and(eq(vaultObligations.id, body.obligationId), eq(vaultObligations.orgId, orgId)))
+      .limit(1);
+    const currency = preliminary[0]?.currency;
+    if (currency !== "USD" && currency !== "CDF") {
+      throw new ApiError(404, "NOT_FOUND", "Obligation introuvable.");
+    }
+    await lockVaultCurrency(db, orgId, currency);
     const obligation = await db
       .select({
         id: vaultObligations.id,
@@ -308,8 +338,9 @@ export async function payObligation(headers: Headers, raw: unknown) {
         orgId: vaultObligations.orgId,
       })
       .from(vaultObligations)
-      .where(eq(vaultObligations.id, body.obligationId))
-      .limit(1);
+      .where(and(eq(vaultObligations.id, body.obligationId), eq(vaultObligations.orgId, orgId)))
+      .limit(1)
+      .for("update");
     const ob = obligation[0];
     if (!ob) {
       throw new ApiError(404, "NOT_FOUND", "Obligation introuvable.");
@@ -320,19 +351,14 @@ export async function payObligation(headers: Headers, raw: unknown) {
     if (ob.status === "paid") {
       throw new ApiError(400, "ALREADY_PAID", "Cette obligation est déjà soldée.");
     }
-    const remaining = ob.amountMinor - ob.paidMinor;
-    const payAmount = Math.min(body.amountMinor, remaining);
+    const remaining = Math.max(0, ob.amountMinor - ob.paidMinor);
+    if (body.amountMinor > remaining) {
+      throw new ApiError(400, "PAYMENT_EXCEEDS_REMAINING", "Le paiement dépasse le solde restant de l’obligation.");
+    }
+    const payAmount = body.amountMinor;
 
     // The vault must actually hold the money in that currency (fail-closed).
-    const entries = await db
-      .select({ kind: vaultEntries.kind, amountMinor: vaultEntries.amountMinor, currency: vaultEntries.currency })
-      .from(vaultEntries)
-      .where(eq(vaultEntries.orgId, orgId));
-    let balance = 0;
-    for (const e of entries) {
-      if (e.currency !== ob.currency) continue;
-      balance += e.kind === "deposit" ? e.amountMinor : -e.amountMinor;
-    }
+    const balance = await getVaultBalance(db, orgId, ob.currency as "USD" | "CDF");
     if (payAmount > balance) {
       throw new ApiError(
         400,
@@ -361,7 +387,7 @@ export async function payObligation(headers: Headers, raw: unknown) {
         status: newPaid >= ob.amountMinor ? "paid" : "open",
         updatedAt: new Date(),
       })
-      .where(eq(vaultObligations.id, ob.id));
+      .where(and(eq(vaultObligations.id, ob.id), eq(vaultObligations.orgId, orgId)));
 
     return { id: ob.id, paidMinor: newPaid, amountMinor: ob.amountMinor, status: newPaid >= ob.amountMinor ? "paid" : "open" };
   });

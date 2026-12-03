@@ -153,6 +153,39 @@ describe("coffre-fort (ADR-0022)", () => {
     ).rejects.toThrow(/insuffis/i);
   });
 
+  it("balance aggregates the full ledger, even when the activity feed is capped at 100", async () => {
+    const before = await getVault(owner.headers);
+    for (let i = 0; i < 105; i++) {
+      await depositToVault(owner.headers, { amountMinor: 1, currency: "USD", note: `ledger-${i}` });
+    }
+    const after = await getVault(owner.headers);
+    expect(after.entries).toHaveLength(100);
+    expect(after.summary.balanceUsdMinor).toBe(before.summary.balanceUsdMinor + 105);
+  });
+
+  it("serializes concurrent withdrawals so the same balance cannot be spent twice", async () => {
+    const before = await getVault(owner.headers);
+    await depositToVault(owner.headers, { amountMinor: 10_000, currency: "CDF", note: "concurrency-test" });
+    const results = await Promise.allSettled([
+      withdrawFromVault(owner.headers, { amountMinor: 8_000, currency: "CDF", note: "parallel-a" }),
+      withdrawFromVault(owner.headers, { amountMinor: 8_000, currency: "CDF", note: "parallel-b" }),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const after = await getVault(owner.headers);
+    expect(after.summary.balanceCdfMinor).toBe(before.summary.balanceCdfMinor + 2_000);
+  });
+
+  it("rejects a payment greater than the remaining obligation instead of silently truncating it", async () => {
+    const obligation = await createObligation(owner.headers, {
+      title: "Test dépassement", kind: "invoice", amountMinor: 1_000,
+      currency: "USD", dueAt: null, note: null,
+    });
+    await expect(payObligation(owner.headers, {
+      obligationId: obligation.id!, amountMinor: 1_001,
+    })).rejects.toThrow(/dépasse/i);
+  });
+
   it("a cashier is denied vault operations (permissions, not role checks)", async () => {
     const cashier = await signup("Cassie Cashier", "cassie-cashier@example.cd");
     await verifyEmail("cassie-cashier@example.cd");

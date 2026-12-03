@@ -12,6 +12,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
+import { obligationProgressPercent } from "@/lib/vault";
 import {
   ApiErrorText,
   Badge,
@@ -182,8 +183,8 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                   </p>
                 ) : (
                   obligations.map((o) => {
-                    const remaining = o.amountMinor - o.paidMinor;
-                    const pct = o.amountMinor > 0 ? Math.round((o.paidMinor / o.amountMinor) * 100) : 0;
+                    const remaining = Math.max(0, o.amountMinor - o.paidMinor);
+                    const pct = obligationProgressPercent(o.paidMinor, o.amountMinor);
                     return (
                       <div
                         key={o.id}
@@ -206,23 +207,32 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                           )}
                         </div>
                         {/* progress */}
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-inset">
+                        <div
+                          className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-inset"
+                          role="progressbar"
+                          aria-label={`Progression du paiement de ${o.title}`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={pct}
+                        >
                           <div
-                            className="h-full rounded-full bg-primary"
+                            className="h-full rounded-full bg-primary transition-[width] duration-300"
                             style={{ width: `${pct}%` }}
                           />
                         </div>
-                        <p className="mt-1.5 text-xs text-muted-foreground">
-                          {money(o.paidMinor, o.currency)} de {money(o.amountMinor, o.currency)} déjà versé
+                        <p className="mt-1.5 flex justify-between gap-2 text-xs text-muted-foreground">
+                          <span>{money(o.paidMinor, o.currency)} de {money(o.amountMinor, o.currency)} déjà versé</span>
+                          <span className="shrink-0 font-semibold tabular-nums">{pct} %</span>
                         </p>
 
                         {o.status !== "paid" && canDeposit && (
                           <div className="mt-2.5 flex items-center gap-2">
                             <input
                               type="number"
-                              min={1}
-                              step={100}
-                              placeholder={`Paiement (${o.currency})`}
+                              min={0.01}
+                              max={remaining / 100}
+                              step={0.01}
+                              placeholder={`Paiement en ${o.currency}`}
                               id={`pay-${o.id}`}
                               className="w-full rounded-control border border-border bg-surface px-2.5 py-1.5 text-sm"
                             />
@@ -233,8 +243,13 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                               disabled={!!busy}
                               onClick={async () => {
                                 const value = Number((document.getElementById(`pay-${o.id}`) as HTMLInputElement)?.value);
-                                if (!value || value <= 0) return;
-                                await post("/api/vault/pay", { obligationId: o.id, amountMinor: value });
+                                const amountMinor = Math.round(value * 100);
+                                if (!Number.isFinite(amountMinor) || amountMinor <= 0) return;
+                                if (amountMinor > remaining) {
+                                  setError("Le paiement dépasse le montant restant.");
+                                  return;
+                                }
+                                await post("/api/vault/pay", { obligationId: o.id, amountMinor });
                               }}
                             >
                               Payer
@@ -251,7 +266,7 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                             onClick={() => post("/api/vault/obligations/" + o.id, {})}
                           >
                             <CheckCircle2 className="size-3.5" />
-                            Régler en intégral
+                            Marquer payée (hors coffre)
                           </Button>
                         )}
                         {canManage && (
