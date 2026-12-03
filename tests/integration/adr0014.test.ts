@@ -1020,7 +1020,11 @@ describe("ADR-0014 — permission isolation & approval-revocation effect", () =>
       withTenantDb(orgId, (db) =>
         authorize(db, { userId: eve.user.id, permission: "cash.open", branchId }),
       ),
-    ).rejects.toMatchObject({ reason: "APPROVAL_REVOKED", status: 403 });
+    ).rejects.toMatchObject({
+      reason: "APPROVAL_REVOKED",
+      status: 403,
+      message: expect.stringContaining("équipe VANNY"),
+    });
 
     // Membership and session are INTACT (removal is a separate, deliberate action).
     const mem = await admin.query(

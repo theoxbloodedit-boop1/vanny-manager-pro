@@ -40,6 +40,7 @@ import {
   EmptyState,
 } from "@/components/ui";
 import { Reveal } from "@/components/motion";
+import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
 import {
   connectPrinter,
   disconnectPrinter,
@@ -264,10 +265,18 @@ export default function SalesPage() {
     mutationFn: async () => flushQueue(),
   });
 
-  const me = useQuery<{ user?: { name?: string } }>({
+  const me = useQuery<{
+    authenticated?: boolean;
+    user?: { name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
+    role?: string | null;
+  }>({
     queryKey: ["me"],
-    queryFn: () => getJson<{ user?: { name?: string } }>("/api/me"),
+    queryFn: () => getJson("/api/me"),
   });
+  const canUseProtectedOperations = Boolean(
+    me.data && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
+  );
+  const approvalBlocked = Boolean(me.data?.authenticated && !canUseProtectedOperations);
   const sellerName = me.data?.user?.name ?? "Vendeur";
   const branches = useQuery<Branch[]>({
     queryKey: ["branches"],
@@ -276,19 +285,22 @@ export default function SalesPage() {
   const products = useQuery<Product[]>({
     queryKey: ["products"],
     queryFn: () => getJson<Product[]>("/api/products"),
+    enabled: canUseProtectedOperations,
   });
   const promotions = useQuery<Array<{ id: string; name: string; kind: "percent" | "fixed"; currency: Currency | null; value: number; productId: string | null }>>({
     queryKey: ["active-promotions", currency],
     queryFn: () => getJson(`/api/promotions?active=1&currency=${currency}`),
+    enabled: canUseProtectedOperations,
   });
   const customers = useQuery<Customer[]>({
     queryKey: ["customers"],
     queryFn: () => getJson<Customer[]>("/api/customers"),
+    enabled: canUseProtectedOperations,
   });
   const sales = useQuery<Sale[]>({
     queryKey: ["sales", branchId || "all"],
     queryFn: () => getJson<Sale[]>(`/api/sales?branchId=${branchId || ""}&limit=15`),
-    enabled: Boolean(branchId),
+    enabled: Boolean(branchId) && canUseProtectedOperations,
   });
 
   // Prix dans la devise de la caisse. USD et CDF sont strictement separes
@@ -444,6 +456,7 @@ export default function SalesPage() {
 
   const saveSaleMut = useMutation({
     mutationFn: async () => {
+      if (!canUseProtectedOperations) throw new Error("Votre compte doit être vérifié par l’équipe VANNY avant de créer une vente.");
       if (!branchId) throw new Error("Choisissez une succursale.");
       if (cart.length === 0) throw new Error("Ajoutez au moins un article.");
       if (!customerName) throw new Error("Saisissez le nom du client.");
@@ -555,6 +568,8 @@ export default function SalesPage() {
           </div>
         </div>
       </Reveal>
+
+      {approvalBlocked && <ApprovalBlockedNotice />}
 
       {/* Caisse : devise + statut hors-ligne */}
       <Reveal delay={0.04}>
@@ -688,7 +703,7 @@ export default function SalesPage() {
                 <Field label="Rechercher un produit">
                   <Input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Nom, catégorie ou code-barres…" />
                 </Field>
-                {saleMode === "expert" && <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
+                {saleMode === "expert" && !approvalBlocked && <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
                   <div className="flex gap-2">
                     <Input
                       value={barcode}
@@ -713,7 +728,11 @@ export default function SalesPage() {
                   </div>
                 </Field>}
               </div>
-              {products.isLoading ? (
+              {me.isLoading ? (
+                <div className="flex justify-center py-4" role="status"><RefreshCw className="size-4 animate-spin" /><span className="sr-only">Vérification du compte</span></div>
+              ) : approvalBlocked ? (
+                <p className="rounded-control bg-warning-soft px-3 py-2 text-sm text-foreground">Le catalogue s’affichera dès que l’équipe VANNY aura confirmé le statut du compte.</p>
+              ) : products.isLoading ? (
                 <div className="flex justify-center py-4" role="status"><RefreshCw className="size-4 animate-spin" /><span className="sr-only">Chargement du catalogue</span></div>
               ) : products.isError ? (
                 <div className="space-y-2 rounded-control border border-danger/30 bg-danger-soft p-3">
@@ -896,7 +915,7 @@ export default function SalesPage() {
                 <Button
                   className="w-full"
                   loading={saveSaleMut.isPending}
-                  disabled={cart.length === 0 || !branchId || !customerName}
+                  disabled={!canUseProtectedOperations || cart.length === 0 || !branchId || !customerName}
                   onClick={() => saveSaleMut.mutate()}
                 >
                   <Check className="size-4" /> Enregistrer la vente

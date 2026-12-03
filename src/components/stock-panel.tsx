@@ -31,6 +31,7 @@ import {
   Spinner,
 } from "@/components/ui";
 import { getJson, postJson } from "@/lib/http-client";
+import { userFacingError } from "@/lib/user-facing-error";
 
 interface Branch {
   id: string;
@@ -188,7 +189,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
           {positions.isLoading ? (
             <div className="flex justify-center py-4"><Spinner /></div>
           ) : positions.isError ? (
-            <EmptyState icon={Boxes} title="Accès refusé" hint={positions.error instanceof Error ? positions.error.message : "Vous n’avez pas le droit de consulter le stock."} />
+            <EmptyState icon={Boxes} title="Accès refusé" hint={positions.error instanceof Error ? userFacingError(positions.error.message) : "Vous n’avez pas le droit de consulter le stock."} />
           ) : (positions.data?.length ?? 0) === 0 ? (
             <EmptyState icon={Boxes} title="Aucun stock" hint="Enregistrez un achat pour alimenter une succursale." />
           ) : (
@@ -327,7 +328,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
           {movements.isLoading ? (
             <div className="flex justify-center py-4"><Spinner /></div>
           ) : movements.isError ? (
-            <p className="text-sm text-danger">Accès refusé — {movements.error instanceof Error ? movements.error.message : "vous n’avez pas le droit de consulter les mouvements."}</p>
+            <p className="text-sm text-danger">Accès refusé — {movements.error instanceof Error ? userFacingError(movements.error.message) : "vous n’avez pas le droit de consulter les mouvements."}</p>
           ) : (movements.data?.length ?? 0) === 0 ? (
             <p className="text-sm text-muted-foreground">Aucun mouvement enregistré.</p>
           ) : (

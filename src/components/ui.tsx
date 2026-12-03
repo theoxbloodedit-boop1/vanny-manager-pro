@@ -6,6 +6,7 @@ import type {
 } from "react";
 import Link from "next/link";
 import type { LucideIcon } from "lucide-react";
+import { userFacingError } from "@/lib/user-facing-error";
 
 /**
  * UI kit — VANNY MANAGER PRO (design system v2, famille "Blanc Signal").
@@ -184,7 +185,7 @@ export function ApiErrorText({ error }: { error?: string | undefined }) {
       role="alert"
       className="rounded-control bg-accent-soft px-3 py-2 text-sm text-accent"
     >
-      {error}
+      {userFacingError(error)}
     </p>
   );
 }

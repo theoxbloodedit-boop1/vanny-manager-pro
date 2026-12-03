@@ -32,6 +32,7 @@ import {
 import { applyTheme, clearTheme, getStoredMode, type ThemeMode } from "@/themes/themes";
 import { useBranding } from "@/lib/use-branding";
 import { StockPanel } from "@/components/stock-panel";
+import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
 import { signOut } from "@/lib/auth-client";
 
 /**
@@ -45,7 +46,7 @@ import { signOut } from "@/lib/auth-client";
 
 interface Me {
   authenticated: boolean;
-  user?: { name: string; email: string };
+  user?: { name: string; email: string; emailVerified?: boolean; manuallyApproved?: boolean };
   organization?: {
     name: string;
     brandName?: string | null;
@@ -105,16 +106,20 @@ export default function VendeurPage() {
     queryKey: ["me"],
     queryFn: () => get<Me>("/api/me"),
   });
+  const canAccessProtectedFeatures = Boolean(
+    me.data?.organization && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
+  );
+  const approvalBlocked = Boolean(me.data?.organization && !canAccessProtectedFeatures);
 
   const salesToday = useQuery<{ count: number; totalMinor: number }>({
     queryKey: ["vendeur-sales-today"],
     queryFn: () => get<{ count: number; totalMinor: number }>("/api/sales?stats=today&mine=1"),
-    enabled: !!me.data?.organization,
+    enabled: canAccessProtectedFeatures,
   });
   const salesList = useQuery<SaleRow[]>({
     queryKey: ["vendeur-sales-list"],
     queryFn: () => get<SaleRow[]>("/api/sales?limit=30&mine=1"),
-    enabled: !!me.data?.organization,
+    enabled: canAccessProtectedFeatures,
   });
   const performance = useQuery<{
     revenue: number;
@@ -141,17 +146,17 @@ export default function VendeurPage() {
     goalReached: boolean;
     period: string;
   }>("/api/me/performance"),
-    enabled: !!me.data?.organization,
+    enabled: canAccessProtectedFeatures,
   });
   const customers = useQuery<CustomerRow[]>({
     queryKey: ["vendeur-customers"],
     queryFn: () => get<CustomerRow[]>("/api/customers"),
-    enabled: !!me.data?.organization,
+    enabled: canAccessProtectedFeatures,
   });
   const products = useQuery<ProductRow[]>({
     queryKey: ["vendeur-products"],
     queryFn: () => get<ProductRow[]>("/api/products"),
-    enabled: !!me.data?.organization,
+    enabled: canAccessProtectedFeatures,
   });
 
   const branding = useBranding(
@@ -235,6 +240,7 @@ export default function VendeurPage() {
         </header>
         <VendeurMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
+          {approvalBlocked ? <ApprovalBlockedNotice /> : <>
           {/* ============ SECTION : VUE D'ENSEMBLE ============ */}
           {section === "overview" && (
             <>
@@ -483,6 +489,7 @@ export default function VendeurPage() {
               </Card>
             </Reveal>
           )}
+          </>}
         </main>
       </div>
     </div>

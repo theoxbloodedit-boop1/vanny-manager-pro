@@ -88,8 +88,8 @@ async function ensureApprovalInEffect(db: TenantDb, userId: string): Promise<voi
   if (!u || (!u.emailVerified && !u.manuallyApproved)) {
     throw new AuthorizationError(
       "APPROVAL_REVOKED",
-      "This account's verification (manual approval) is not in effect; " +
-        "protected operations are blocked.",
+      "La vérification ou l’approbation manuelle de ce compte n’est pas active. " +
+        "Les opérations protégées sont bloquées; contactez l’équipe VANNY pour vérifier le statut du compte.",
     );
   }
 }
