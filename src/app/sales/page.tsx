@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import { useRouter } from "next/navigation";
 import {
   useQuery,
   useMutation,
@@ -26,6 +27,7 @@ import {
   ScanLine,
   Undo2,
   RotateCcw,
+  ArrowLeft,
 } from "lucide-react";
 import {
   Button,
@@ -172,6 +174,8 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 
 export default function SalesPage() {
   const qc = useQueryClient();
+  const router = useRouter();
+  const [saleMode, setSaleMode] = useState<"simple" | "expert">("simple");
 
   const [branchId, setBranchId] = useState("");
   const [cart, setCart] = useState<SaleItem[]>([]);
@@ -528,9 +532,18 @@ export default function SalesPage() {
     <div className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
       <Reveal>
         <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Store className="size-5 text-primary" />
-            <h1 className="text-lg font-extrabold tracking-tight">Point de vente</h1>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <Store className="size-5 shrink-0 text-primary" />
+              <h1 className="text-lg font-extrabold tracking-tight">Point de vente</h1>
+            </div>
+            <Button type="button" variant="outline" className="shrink-0" onClick={() => router.push("/vendeur")}>
+              <ArrowLeft className="size-4" /> Espace vendeur
+            </Button>
+          </div>
+          <div className="flex rounded-control bg-surface-inset p-1" role="group" aria-label="Mode de vente">
+            <button type="button" aria-pressed={saleMode === "simple"} onClick={() => setSaleMode("simple")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "simple" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente simple</button>
+            <button type="button" aria-pressed={saleMode === "expert"} onClick={() => setSaleMode("expert")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "expert" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente experte</button>
           </div>
           <p className="text-sm text-muted-foreground">
             Vos ventes, votre caisse et votre stock dans votre téléphone.
@@ -608,7 +621,7 @@ export default function SalesPage() {
       </Reveal>
 
       {/* Bluetooth imprimante */}
-      <Reveal delay={0.08}>
+      {saleMode === "expert" && <Reveal delay={0.08}>
         <Card title="Imprimante de vente (Bluetooth)" icon={Printer}
           subtitle="Connectez votre mini imprimante thermique pour imprimer les tickets.">
           <div className="space-y-3">
@@ -664,7 +677,7 @@ export default function SalesPage() {
             <ApiErrorText error={error} />
           </div>
         </Card>
-      </Reveal>
+      </Reveal>}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Catalogue + panier */}
@@ -675,7 +688,7 @@ export default function SalesPage() {
                 <Field label="Rechercher un produit">
                   <Input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Nom, catégorie ou code-barres…" />
                 </Field>
-                <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
+                {saleMode === "expert" && <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
                   <div className="flex gap-2">
                     <Input
                       value={barcode}
@@ -698,7 +711,7 @@ export default function SalesPage() {
                       <ScanLine className="size-4" /> Ajouter
                     </Button>
                   </div>
-                </Field>
+                </Field>}
               </div>
               {products.isLoading ? (
                 <div className="flex justify-center py-4" role="status"><RefreshCw className="size-4 animate-spin" /><span className="sr-only">Chargement du catalogue</span></div>
@@ -859,25 +872,27 @@ export default function SalesPage() {
                     ))}
                   </Select>
                 </Field>
-                <Field label="Promotion">
-                  <Select value={promotionId} onChange={(e) => setPromotionId(e.target.value)}>
-                    <option value="">Aucune promotion</option>
-                    {promotions.data?.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.kind === "percent" ? `${p.value}%` : `${p.value} ${p.currency}`}</option>)}
-                  </Select>
-                </Field>
-                <Field
-                  label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
-                  hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
-                >
-                  <Input
-                    type="number"
-                    min={0}
-                    value={promotionId ? String(discountMinor) : discountInput}
-                    onChange={(e) => setDiscountInput(e.target.value)}
-                    disabled={Boolean(promotionId)}
-                    placeholder="0"
-                  />
-                </Field>
+                {saleMode === "expert" && <>
+                  <Field label="Promotion">
+                    <Select value={promotionId} onChange={(e) => setPromotionId(e.target.value)}>
+                      <option value="">Aucune promotion</option>
+                      {promotions.data?.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.kind === "percent" ? `${p.value}%` : `${p.value} ${p.currency}`}</option>)}
+                    </Select>
+                  </Field>
+                  <Field
+                    label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
+                    hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
+                  >
+                    <Input
+                      type="number"
+                      min={0}
+                      value={promotionId ? String(discountMinor) : discountInput}
+                      onChange={(e) => setDiscountInput(e.target.value)}
+                      disabled={Boolean(promotionId)}
+                      placeholder="0"
+                    />
+                  </Field>
+                </>}
                 <Button
                   className="w-full"
                   loading={saveSaleMut.isPending}

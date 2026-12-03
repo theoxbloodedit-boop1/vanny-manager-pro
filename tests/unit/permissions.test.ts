@@ -78,6 +78,8 @@ describe("roleHasPermission — role resolution", () => {
     expect(roleHasPermission("cashier", "reports.view")).toBe(false);
     expect(roleHasPermission("seller", "sales.create")).toBe(true);
     expect(roleHasPermission("seller", "cash.open")).toBe(false);
+    expect(roleHasPermission("seller", "inventory.view")).toBe(true);
+    expect(roleHasPermission("seller", "inventory.adjust")).toBe(false);
     expect(roleHasPermission("accountant", "reports.export")).toBe(true);
     expect(roleHasPermission("stock_manager", "inventory.adjust")).toBe(true);
     expect(roleHasPermission("stock_manager", "sales.create")).toBe(false);

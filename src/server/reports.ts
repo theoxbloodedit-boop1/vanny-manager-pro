@@ -30,7 +30,7 @@ import { branches } from "../db/schema/org";
 import { expenses } from "../db/schema/sections";
 
 /** Périodes supportées par le tableau de bord. */
-export const REPORT_PERIODS = ["day", "week", "month", "all"] as const;
+export const REPORT_PERIODS = ["day", "week", "month", "year", "all"] as const;
 export type ReportPeriod = (typeof REPORT_PERIODS)[number];
 
 interface PeriodBounds {
@@ -44,6 +44,7 @@ interface PeriodBounds {
  * - day   : aujourd'hui à 00:00
  * - week  : lundi de la semaine courante à 00:00
  * - month : 1er du mois à 00:00
+ * - year  : 1er janvier à 00:00
  * - all   : null (pas de filtrage temporel)
  */
 function periodBounds(period: ReportPeriod): PeriodBounds {
@@ -58,6 +59,10 @@ function periodBounds(period: ReportPeriod): PeriodBounds {
   }
   if (period === "month") {
     start.setDate(1);
+    return { start };
+  }
+  if (period === "year") {
+    start.setMonth(0, 1);
     return { start };
   }
   return { start: null };
@@ -138,14 +143,16 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
     await authorize(db, { userId, permission: "reports.view" });
     const bounds = periodBounds(period);
 
-    // ---- CA par période (jour / semaine / mois / total) -------------------
+    // ---- CA par période (jour / semaine / mois / année / total) ----------
     const dayBounds = periodBounds("day");
     const weekBounds = periodBounds("week");
     const monthBounds = periodBounds("month");
-    const [day, week, month, all] = await Promise.all([
+    const yearBounds = periodBounds("year");
+    const [day, week, month, year, all] = await Promise.all([
       caForPeriod(db, orgId, dayBounds.start, branchId),
       caForPeriod(db, orgId, weekBounds.start, branchId),
       caForPeriod(db, orgId, monthBounds.start, branchId),
+      caForPeriod(db, orgId, yearBounds.start, branchId),
       caForPeriod(db, orgId, null, branchId),
     ]);
 
@@ -157,7 +164,9 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
           ? week
           : period === "month"
             ? month
-            : all;
+            : period === "year"
+              ? year
+              : all;
 
     // ---- Top / flop produits (CA par produit, ventes completed) ----------
     const productConds = [
@@ -170,17 +179,19 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       .select({
         productId: salesItems.productId,
         name: salesItems.name,
+        currency: sales.currency,
         qty: sql<number>`sum(${salesItems.qty})::int`,
         revenue: sql<number>`sum(${salesItems.totalMinor})::bigint`,
       })
       .from(salesItems)
       .innerJoin(sales, eq(salesItems.saleId, sales.id))
       .where(and(...productConds))
-      .groupBy(salesItems.productId, salesItems.name);
+      .groupBy(salesItems.productId, salesItems.name, sales.currency);
     const ranked = productRows
       .map((r) => ({
         productId: r.productId,
         name: r.name,
+        currency: r.currency,
         qty: toNum(r.qty),
         revenue: toNum(r.revenue),
       }))
@@ -213,10 +224,14 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       currency: r.currency,
       amount: toNum(r.revenue) - toNum(r.cost),
     })));
-    const marginPct =
-      profitBuckets.total > 0
-        ? Math.round((profitBuckets.total * 1000) / Math.max(selected.revenue.total, 1)) / 10
-        : null;
+    const marginPct = {
+      USD: selected.revenue.USD > 0
+        ? Math.round((profitBuckets.USD * 1000) / selected.revenue.USD) / 10
+        : null,
+      CDF: selected.revenue.CDF > 0
+        ? Math.round((profitBuckets.CDF * 1000) / selected.revenue.CDF) / 10
+        : null,
+    };
 
     // ---- Dépenses (sorties d'argent hors caisse) -------------------------
     const expenseConds = [eq(expenses.orgId, orgId)];
@@ -242,21 +257,24 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         .where(and(...customerConds)),
     ]);
 
-    // ---- Valeur du stock (qty × coût d'achat, sur le ledger) ------------
-    // Le coût de référence est USD si disponible, sinon CDF, sinon 0.
+    // ---- Valeur du stock (qty × coût d'achat par devise) -----------------
     const stockValueRow = await db.execute(sql`
-      select coalesce(sum(bs.qty * coalesce(p.cost_usd_minor, p.cost_cdf_minor, 0)), 0)::bigint as value
+      select
+        coalesce(sum(case when p.cost_usd_minor is not null then bs.qty * p.cost_usd_minor else 0 end), 0)::bigint as usd,
+        coalesce(sum(case when p.cost_cdf_minor is not null then bs.qty * p.cost_cdf_minor else 0 end), 0)::bigint as cdf
       from branch_stock bs
       join products p on p.id = bs.product_id
       where bs.org_id = ${orgId}
     `);
-    const stockValue = toNum((stockValueRow.rows[0] as { value?: number } | undefined)?.value);
+    const stockValueResult = stockValueRow.rows[0] as { usd?: number; cdf?: number } | undefined;
+    const stockValue = { USD: toNum(stockValueResult?.usd), CDF: toNum(stockValueResult?.cdf) };
 
     // ---- Performance par boutique (CA + ventes) --------------------------
     const branchRows = await db
       .select({
         branchId: branches.id,
         name: branches.name,
+        currency: sales.currency,
         revenue: sql<number>`sum(${sales.totalMinor})::bigint`,
         count: sql<number>`count(*)::int`,
       })
@@ -267,13 +285,14 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         eq(sales.status, "completed"),
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
       ))
-      .groupBy(branches.id, branches.name)
+      .groupBy(branches.id, branches.name, sales.currency)
       .orderBy(desc(sql`sum(${sales.totalMinor})`));
 
     // ---- Performance par vendeur (CA, ventes, annulations) ---------------
     const sellerRows = await db
       .select({
         sellerName: sales.sellerName,
+        currency: sales.currency,
         revenue: sql<number>`sum(${sales.totalMinor})::bigint`,
         count: sql<number>`count(*)::int`,
         voided: sql<number>`sum(case when ${sales.status} = 'voided' then 1 else 0 end)::int`,
@@ -286,7 +305,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
         ...(branchId ? [eq(sales.branchId, branchId)] : []),
       ))
-      .groupBy(sales.sellerName)
+      .groupBy(sales.sellerName, sales.currency)
       .orderBy(desc(sql`sum(${sales.totalMinor})`));
 
     return {
@@ -313,6 +332,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       branches: branchRows.map((b) => ({
         branchId: b.branchId,
         name: b.name,
+        currency: b.currency,
         revenue: toNum(b.revenue),
         count: toNum(b.count),
       })),
@@ -320,6 +340,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         .filter((s) => s.sellerName)
         .map((s) => ({
           sellerName: s.sellerName,
+          currency: s.currency,
           revenue: toNum(s.revenue),
           count: toNum(s.count),
           voided: toNum(s.voided),
@@ -329,6 +350,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         day: day.revenue,
         week: week.revenue,
         month: month.revenue,
+        year: year.revenue,
         all: all.revenue,
       },
     };

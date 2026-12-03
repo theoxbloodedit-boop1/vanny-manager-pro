@@ -31,6 +31,7 @@ import { Logo } from "@/components/ui";
 export type AdminSection =
   | "overview"
   | "catalog"
+  | "clients"
   | "stock"
   | "team"
   | "branches"
@@ -61,6 +62,7 @@ const NAV: NavItem[] = [
   { id: "overview", label: "Vue d'ensemble", icon: LayoutDashboard },
   { id: "rapports", label: "Rapports", icon: BarChart3, perm: ["reports.view"] },
   { id: "catalog", label: "Catalogue", icon: Package, perm: ["products.view"] },
+  { id: "clients", label: "Clients", icon: Users, perm: ["customers.view"] },
   { id: "stock", label: "Stock", icon: Boxes, perm: ["inventory.view"] },
   { id: "vault", label: "Coffre-fort", icon: Banknote, perm: ["vault.view"] },
   { id: "expenses", label: "Dépenses", icon: Banknote, perm: ["expenses.view"] },

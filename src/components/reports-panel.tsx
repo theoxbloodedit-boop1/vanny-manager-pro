@@ -38,18 +38,19 @@ interface ReportRow {
   avgBasket: { USD: number; CDF: number; total: number };
   customersCount: number;
   grossProfit: { USD: number; CDF: number; total: number };
-  marginPct: number | null;
+  marginPct: { USD: number | null; CDF: number | null };
   expenses: { USD: number; CDF: number; total: number };
-  stockValue: number;
+  stockValue: { USD: number; CDF: number };
   receivables: number;
-  topProducts: Array<{ productId: string; name: string; qty: number; revenue: number }>;
-  flopProducts: Array<{ productId: string; name: string; qty: number; revenue: number }>;
-  branches: Array<{ branchId: string; name: string; revenue: number; count: number }>;
-  sellers: Array<{ sellerName: string; revenue: number; count: number; voided: number; refunded: number }>;
+  topProducts: Array<{ productId: string; name: string; currency: string; qty: number; revenue: number }>;
+  flopProducts: Array<{ productId: string; name: string; currency: string; qty: number; revenue: number }>;
+  branches: Array<{ branchId: string; name: string; currency: string; revenue: number; count: number }>;
+  sellers: Array<{ sellerName: string; currency: string; revenue: number; count: number; voided: number; refunded: number }>;
   caByPeriod: {
     day: { USD: number; CDF: number; total: number };
     week: { USD: number; CDF: number; total: number };
     month: { USD: number; CDF: number; total: number };
+    year: { USD: number; CDF: number; total: number };
     all: { USD: number; CDF: number; total: number };
   };
   period: string;
@@ -59,6 +60,7 @@ const PERIODS = [
   { value: "day", label: "Jour" },
   { value: "week", label: "Semaine" },
   { value: "month", label: "Mois" },
+  { value: "year", label: "Année" },
   { value: "all", label: "Tout" },
 ] as const;
 
@@ -66,6 +68,10 @@ const CURRENCY_LABEL: Record<string, string> = { USD: "USD", CDF: "CDF" };
 
 function money(minor: number, currency: string): string {
   return new Intl.NumberFormat("fr-FR").format(minor) + " " + (CURRENCY_LABEL[currency] ?? currency);
+}
+
+function moneyPair(amount: { USD: number; CDF: number }): string {
+  return `${money(amount.USD, "USD")} · ${money(amount.CDF, "CDF")}`;
 }
 
 export function ReportsPanel() {
@@ -135,21 +141,19 @@ export function ReportsPanel() {
         <>
           {/* KPIs */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            <Stat label="CA (période)" value={money(r.revenue.total, r.period === "all" ? "USD" : "USD")} icon={Banknote} tone="primary" />
+            <Stat label="CA (USD · CDF)" value={moneyPair(r.revenue)} icon={Banknote} tone="primary" />
             <Stat label="Ventes" value={r.salesCount} icon={TrendingUp} tone="neutral" />
-            <Stat label="Panier moyen" value={money(r.avgBasket.total, "USD")} icon={Wallet} tone="neutral" />
+            <Stat label="Panier moyen (USD · CDF)" value={moneyPair(r.avgBasket)} icon={Wallet} tone="neutral" />
             <Stat label="Clients" value={r.customersCount} icon={Users} tone="neutral" />
           </div>
 
           {/* CA par période */}
           <Card title="Chiffre d'affaires par période" subtitle="Ventes completed — les annulations/remboursements ne comptent pas." icon={TrendingUp}>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {(["day", "week", "month", "all"] as const).map((p) => (
+              {(["day", "week", "month", "year", "all"] as const).map((p) => (
                 <div key={p} className="rounded-control bg-surface-inset p-3">
-                  <p className="text-xs text-muted-foreground capitalize">{p}</p>
-                  <p className="mt-1 text-xl font-extrabold tabular-nums">
-                    {money(r.caByPeriod[p].total, "USD")}
-                  </p>
+                  <p className="text-xs text-muted-foreground">{{ day: "Aujourd'hui", week: "Cette semaine", month: "Ce mois", year: "Cette année", all: "Depuis le début" }[p]}</p>
+                  <p className="mt-1 text-sm font-extrabold tabular-nums">{moneyPair(r.caByPeriod[p])}</p>
                 </div>
               ))}
             </div>
@@ -161,12 +165,12 @@ export function ReportsPanel() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
                   <span className="text-sm font-semibold">Bénéfice brut</span>
-                  <span className="text-lg font-extrabold tabular-nums text-success">{money(r.grossProfit.total, "USD")}</span>
+                  <span className="text-right text-sm font-extrabold tabular-nums text-success">{moneyPair(r.grossProfit)}</span>
                 </div>
-                <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
+                <div className="flex items-center justify-between gap-2 rounded-control bg-surface-inset p-3">
                   <span className="text-sm font-semibold">Taux de marge</span>
-                  <Badge tone={r.marginPct && r.marginPct >= 0 ? "success" : "neutral"}>
-                    {r.marginPct == null ? "n/a" : `${r.marginPct} %`}
+                  <Badge tone={r.marginPct.USD != null || r.marginPct.CDF != null ? "success" : "neutral"}>
+                    USD {r.marginPct.USD == null ? "n/a" : `${r.marginPct.USD}%`} · CDF {r.marginPct.CDF == null ? "n/a" : `${r.marginPct.CDF}%`}
                   </Badge>
                 </div>
               </div>
@@ -175,14 +179,14 @@ export function ReportsPanel() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
                   <span className="text-sm font-semibold">Dépenses</span>
-                  <span className="text-lg font-extrabold tabular-nums text-accent">{money(r.expenses.total, "USD")}</span>
+                  <span className="text-right text-sm font-extrabold tabular-nums text-accent">{moneyPair(r.expenses)}</span>
                 </div>
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
                   <span className="text-sm font-semibold">Valeur du stock</span>
-                  <span className="text-lg font-extrabold tabular-nums">{money(r.stockValue, "USD")}</span>
+                  <span className="text-right text-sm font-extrabold tabular-nums">{moneyPair(r.stockValue)}</span>
                 </div>
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
-                  <span className="text-sm font-semibold">Créances clients</span>
+                  <span className="text-sm font-semibold">Créances (devise non suivie)</span>
                   <span className="text-lg font-extrabold tabular-nums text-warning">{money(r.receivables, "USD")}</span>
                 </div>
               </div>
@@ -191,29 +195,29 @@ export function ReportsPanel() {
 
           {/* Top / flop produits */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <Card title="Top produits" subtitle="Par chiffre d'affaires." icon={ArrowUpRight}>
+            <Card title="Top produits" subtitle="Montants indiqués par devise, sans conversion entre USD et CDF." icon={ArrowUpRight}>
               {r.topProducts.length === 0 ? (
                 <p className="py-2 text-sm text-muted-foreground">Aucune vente.</p>
               ) : (
                 <ul className="space-y-1.5">
                   {r.topProducts.map((p) => (
-                    <li key={p.productId ?? p.name} className="flex items-center justify-between text-sm">
+                    <li key={`${p.productId ?? p.name}-${p.currency}`} className="flex items-center justify-between text-sm">
                       <span className="min-w-0 truncate font-medium">{p.name} <span className="text-xs text-muted-foreground">×{p.qty}</span></span>
-                      <span className="tabular-nums font-semibold">{money(p.revenue, "USD")}</span>
+                      <span className="tabular-nums font-semibold">{money(p.revenue, p.currency)}</span>
                     </li>
                   ))}
                 </ul>
               )}
             </Card>
-            <Card title="Flop produits" subtitle="Les moins rentables." icon={ArrowDownRight}>
+            <Card title="Flop produits" subtitle="Montants par devise; les devises ne sont pas comparées entre elles." icon={ArrowDownRight}>
               {r.flopProducts.length === 0 ? (
                 <p className="py-2 text-sm text-muted-foreground">Aucune vente.</p>
               ) : (
                 <ul className="space-y-1.5">
                   {r.flopProducts.map((p) => (
-                    <li key={p.productId ?? p.name} className="flex items-center justify-between text-sm">
+                    <li key={`${p.productId ?? p.name}-${p.currency}`} className="flex items-center justify-between text-sm">
                       <span className="min-w-0 truncate font-medium">{p.name} <span className="text-xs text-muted-foreground">×{p.qty}</span></span>
-                      <span className="tabular-nums font-semibold">{money(p.revenue, "USD")}</span>
+                      <span className="tabular-nums font-semibold">{money(p.revenue, p.currency)}</span>
                     </li>
                   ))}
                 </ul>
@@ -222,16 +226,16 @@ export function ReportsPanel() {
           </div>
 
           {/* Performance par boutique */}
-          <Card title="Performance par succursale" subtitle="CA + nombre de ventes." icon={Store}>
+          <Card title="Performance par succursale" subtitle="Chiffre d’affaires présenté séparément par devise." icon={Store}>
             {r.branches.length === 0 ? (
               <p className="py-2 text-sm text-muted-foreground">Aucune vente enregistrée.</p>
             ) : (
               <ul className="divide-y divide-border">
                 {r.branches.map((b) => (
-                  <li key={b.branchId} className="flex items-center justify-between py-2 text-sm">
+                  <li key={`${b.branchId}-${b.currency}`} className="flex items-center justify-between py-2 text-sm">
                     <span className="font-semibold">{b.name}</span>
                     <span className="tabular-nums">
-                      <span className="font-bold">{money(b.revenue, "USD")}</span>
+                      <span className="font-bold">{money(b.revenue, b.currency)}</span>
                       <span className="ml-2 text-xs text-muted-foreground">{b.count} ventes</span>
                     </span>
                   </li>
@@ -247,12 +251,12 @@ export function ReportsPanel() {
             ) : (
               <ul className="divide-y divide-border">
                 {r.sellers.map((s) => (
-                  <li key={s.sellerName} className="flex items-center justify-between gap-3 py-2 text-sm">
+                  <li key={`${s.sellerName}-${s.currency}`} className="flex items-center justify-between gap-3 py-2 text-sm">
                     <span className="min-w-0 truncate font-semibold">{s.sellerName}</span>
                     <div className="flex shrink-0 items-center gap-2 tabular-nums">
                       {s.voided > 0 && <Badge tone="danger">{s.voided} ann.</Badge>}
                       {s.refunded > 0 && <Badge tone="warning">{s.refunded} remb.</Badge>}
-                      <span className="font-bold">{money(s.revenue, "USD")}</span>
+                      <span className="font-bold">{money(s.revenue, s.currency)}</span>
                       <span className="text-xs text-muted-foreground">{s.count} ventes</span>
                     </div>
                   </li>

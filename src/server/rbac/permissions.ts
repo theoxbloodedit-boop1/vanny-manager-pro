@@ -152,7 +152,7 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   admin: ADMIN,
   manager: MANAGER,
   cashier: ["cash.open", "cash.close", "cash.view", "sales.create", "sales.view", "customers.view", "customers.manage"],
-  seller: ["sales.create", "sales.view", "customers.view", "customers.manage", "products.view"],
+  seller: ["sales.create", "sales.view", "customers.view", "customers.manage", "products.view", "inventory.view"],
   stock_manager: [
     "inventory.view",
     "inventory.adjust",

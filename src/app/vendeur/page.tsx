@@ -31,6 +31,7 @@ import {
 } from "@/components/admin/vendeur-sidebar";
 import { applyTheme, clearTheme, getStoredMode, type ThemeMode } from "@/themes/themes";
 import { useBranding } from "@/lib/use-branding";
+import { StockPanel } from "@/components/stock-panel";
 import { signOut } from "@/lib/auth-client";
 
 /**
@@ -439,6 +440,17 @@ export default function VendeurPage() {
                 )}
               </Card>
             </Reveal>
+          )}
+
+          {/* ============ SECTION : STOCK EN LECTURE SEULE ============ */}
+          {section === "stock" && (me.data.permissions ?? []).includes("inventory.view") && (
+            <div className="space-y-3">
+              <div>
+                <h2 className="text-lg font-extrabold tracking-tight">Stock — consultation</h2>
+                <p className="text-sm text-muted-foreground">Vous pouvez consulter les quantités; les mouvements restent réservés aux personnes autorisées.</p>
+              </div>
+              <StockPanel canEdit={false} />
+            </div>
           )}
 
           {/* ============ SECTION : CATALOGUE ============ */}

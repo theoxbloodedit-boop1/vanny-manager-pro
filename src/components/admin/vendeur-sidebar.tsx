@@ -2,6 +2,7 @@
 
 import {
   LayoutDashboard,
+  Boxes,
   LogOut,
   Package,
   Receipt,
@@ -27,7 +28,8 @@ export type VendeurSection =
   | "ventes"
   | "clients"
   | "performance"
-  | "catalogue";
+  | "catalogue"
+  | "stock";
 
 interface NavItem {
   id: VendeurSection;
@@ -45,6 +47,7 @@ const NAV: NavItem[] = [
   // Catalogue is read-only and gated on products.view: a cashier (who can sell
   // but not browse the catalogue) must not see this section.
   { id: "catalogue", label: "Catalogue", icon: Package, perm: ["products.view"] },
+  { id: "stock", label: "Stock (lecture seule)", icon: Boxes, perm: ["inventory.view"] },
 ];
 
 function canSee(item: NavItem, permissions: string[]): boolean {

@@ -55,6 +55,7 @@ import { VariantsPanel } from "@/components/variants-panel";
 import { PromotionsPanel } from "@/components/promotions-panel";
 import { CashPanel } from "@/components/cash-panel";
 import { StockPanel } from "@/components/stock-panel";
+import { CustomersPanel } from "@/components/customers-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { BrandingPanel } from "@/components/branding-panel";
 import { VaultPanel } from "@/components/vault-panel";
@@ -501,6 +502,7 @@ export default function AdminPage() {
                       { id: "catalog" as AdminSection, label: "Catalogue", icon: Package },
                       { id: "stock" as AdminSection, label: "Stock", icon: Boxes },
                       { id: "rapports" as AdminSection, label: "Rapports", icon: ChartLine },
+                      { id: "clients" as AdminSection, label: "Clients", icon: Users },
                       { id: "vault" as AdminSection, label: "Coffre-fort", icon: Banknote },
                       { id: "expenses" as AdminSection, label: "Dépenses", icon: Banknote },
                       { id: "suppliers" as AdminSection, label: "Fournisseurs", icon: Truck },
@@ -511,7 +513,7 @@ export default function AdminPage() {
                       { id: "branding" as AdminSection, label: "Identité", icon: Palette },
                       { id: "overview" as AdminSection, label: "Vue d’ensemble", icon: KeyRound },
                     ]
-                  ).map((q) => {
+                  ).filter((q) => q.id !== "clients" || perms.includes("customers.view")).map((q) => {
                     const Icon = q.icon;
                     return (
                       <button
@@ -530,6 +532,11 @@ export default function AdminPage() {
                 </div>
               </Card>
             </div>
+          )}
+
+          {/* ---- CLIENTS ---- */}
+          {section === "clients" && perms.includes("customers.view") && (
+            <CustomersPanel permissions={perms} />
           )}
 
           {/* ---- CATALOG ---- */}

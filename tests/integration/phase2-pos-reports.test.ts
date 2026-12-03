@@ -497,5 +497,13 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
     // La vente annulée n'apparaît ni dans le CA ni dans le panier.
     expect(report.revenue.total).toBe(3000);
     expect(report.salesCount).toBeGreaterThanOrEqual(2);
+
+    // Le filtre annuel comprend les transactions de l’année en cours.
+    const yearReport = await reportsOverview(
+      alice.headers,
+      new URLSearchParams({ period: "year", branchId: brStats }),
+    );
+    expect(yearReport.revenue.USD).toBe(expectedRevenue);
+    expect(yearReport.caByPeriod.year.USD).toBe(expectedRevenue);
   });
 });
