@@ -47,6 +47,9 @@ import {
   type PrinterDevice,
 } from "@/lib/printer";
 import { buildInvoicePdf, shareInvoicePdf, type InvoiceData } from "@/lib/invoice";
+import { readApiResponse } from "@/lib/api-response";
+import { removeSyncedSale } from "@/lib/sales-queue";
+import { findBarcodeMatch } from "@/lib/barcode-match";
 
 interface Branch {
   id: string;
@@ -56,6 +59,7 @@ interface Product {
   id: string;
   name: string;
   barcode?: string | null;
+  sku?: string | null;
   categoryName?: string | null;
   priceUsdMinor?: number | null;
   priceCdfMinor?: number | null;
@@ -153,9 +157,9 @@ function writeQueue(items: PendingSale[]) {
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(path, { cache: "no-store" });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || "Requête impossible");
-  return data as T;
+  const data = await readApiResponse<T>(res, "Requête impossible");
+  if (data === null) throw new Error("Le serveur n’a pas renvoyé les données attendues. Réessayez.");
+  return data;
 }
 async function postJson<T>(path: string, body: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -163,9 +167,7 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.message || "Action impossible");
-  return data as T;
+  return (await readApiResponse<T>(res, "Action impossible")) as T;
 }
 
 export default function SalesPage() {
@@ -184,10 +186,12 @@ export default function SalesPage() {
   const [printerName, setPrinterName] = useState<string>("");
   const [bluetoothAvailable, setBluetoothAvailable] = useState<boolean | null>(null);
   const intentionalPrinterDisconnect = useRef(false);
+  const checkoutIdempotencyKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const [currency, setCurrency] = useState<Currency>("CDF");
   const [paymentMethod, setPaymentMethod] = useState<string>("cash");
   const [discountInput, setDiscountInput] = useState<string>("");
   const [barcode, setBarcode] = useState<string>("");
+  const [productSearch, setProductSearch] = useState("");
   const [online, setOnline] = useState<boolean>(
     () => (typeof navigator === "undefined" ? true : navigator.onLine),
   );
@@ -198,8 +202,9 @@ export default function SalesPage() {
   const [sendingInvoice, setSendingInvoice] = useState(false);
   const [actionError, setActionError] = useState<string>("");
 
-  const formatAmount = (minor: number) =>
-    new Intl.NumberFormat("fr-FR").format(minor) + " " + currency;
+  const formatAmountIn = (minor: number, unit: string) =>
+    new Intl.NumberFormat("fr-FR").format(minor) + " " + unit;
+  const formatAmount = (minor: number) => formatAmountIn(minor, currency);
 
   // Synchronise la queue hors-ligne au rebond de la connexion (dans un callback
   // d'evenement, pas dans le corps de l'effect, pour eviter les renders en cascade).
@@ -210,7 +215,7 @@ export default function SalesPage() {
     for (const sale of queue) {
       try {
         await postJson("/api/sales", sale);
-        writeQueue(readQueue().filter((x) => x !== sale));
+        writeQueue(removeSyncedSale(readQueue(), sale.idempotencyKey));
       } catch {
         break;
       }
@@ -291,9 +296,14 @@ export default function SalesPage() {
     return variant?.priceCdfMinor ?? p.priceCdfMinor ?? null;
   };
   const hasPriceInCurrency = (p: Product): boolean => productPrice(p, selectedVariants[p.id]) !== null;
+  const visibleProducts = (products.data ?? []).filter((p) => {
+    const term = productSearch.trim().toLocaleLowerCase("fr");
+    return !term || [p.name, p.sku ?? "", p.barcode ?? "", p.categoryName ?? ""]
+      .some((value) => value.toLocaleLowerCase("fr").includes(term));
+  });
 
-  const addProduct = (p: Product, explicitVariantId?: string) => {
-    const variantId = explicitVariantId ?? selectedVariants[p.id] ?? undefined;
+  const addProduct = (p: Product, explicitVariantId?: string, useSelectedVariant = true) => {
+    const variantId = explicitVariantId ?? (useSelectedVariant ? selectedVariants[p.id] || undefined : undefined);
     const price = productPrice(p, variantId);
     if (price === null) return;
     const cartKey = `${p.id}:${variantId ?? "base"}`;
@@ -312,13 +322,13 @@ export default function SalesPage() {
       const code = barcode.trim();
       if (!code) return;
       const found = await getJson<Product[]>(`/api/products?q=${encodeURIComponent(code)}`);
-      const match = found.find((p) => p.barcode === code) ?? found.find((p) => p.variants?.some((v) => v.barcode === code)) ?? found[0];
-      if (!match) throw new Error(`Aucun produit pour le code-barres « ${code} ».`);
-      const matchedVariant = match.variants?.find((v) => v.barcode === code);
-      if (productPrice(match, matchedVariant?.id ?? selectedVariants[match.id]) === null) {
+      const barcodeMatch = findBarcodeMatch(found, code);
+      if (!barcodeMatch) throw new Error(`Aucun code-barres exact « ${code} » dans le catalogue.`);
+      const match = barcodeMatch.product;
+      if (productPrice(match, barcodeMatch.variantId ?? selectedVariants[match.id]) === null) {
         throw new Error(`« ${match.name} » n'a pas de prix en ${currency}.`);
       }
-      addProduct(match, matchedVariant?.id);
+      addProduct(match, barcodeMatch.variantId, false);
       setBarcode("");
     },
     onError: (e: Error) => setError(e.message),
@@ -388,7 +398,7 @@ export default function SalesPage() {
   };
 
   const printMut = useMutation({
-    mutationFn: () => doPrint(cart, customerName || "Vendeur"),
+    mutationFn: () => doPrint(cart, sellerName || "Vendeur"),
     onError: (e: Error) => setError(e.message),
   });
 
@@ -417,9 +427,7 @@ export default function SalesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.message || "Action impossible");
-      return data;
+      return readApiResponse(res, "Action impossible");
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["sales"] });
@@ -435,14 +443,10 @@ export default function SalesPage() {
       if (!branchId) throw new Error("Choisissez une succursale.");
       if (cart.length === 0) throw new Error("Ajoutez au moins un article.");
       if (!customerName) throw new Error("Saisissez le nom du client.");
-      const payload: PendingSale = {
+      const saleDetails = {
         branchId,
         currency,
         paymentMethod,
-        // Clé idéempotente générée côté client : une re-soumission (double
-        // pression, retry, flush de la queue hors-ligne) ne peut jamais
-        // comptabiliser la vente deux fois (ADR-0025).
-        idempotencyKey: newIdempotencyKey(),
         discountMinor,
         promotionId: promotionId || undefined,
         customerId: customerId ?? undefined,
@@ -450,6 +454,12 @@ export default function SalesPage() {
         customerPhone: customerPhone || undefined,
         items: cart.map(({ productId, variantId, name, qty, unitPriceMinor }) => ({ productId, ...(variantId ? { variantId } : {}), name, qty, unitPriceMinor })),
       };
+      const fingerprint = JSON.stringify(saleDetails);
+      const idempotencyKey = checkoutIdempotencyKey.current?.fingerprint === fingerprint
+        ? checkoutIdempotencyKey.current.key
+        : newIdempotencyKey();
+      checkoutIdempotencyKey.current = { fingerprint, key: idempotencyKey };
+      const payload: PendingSale = { ...saleDetails, idempotencyKey };
       // Hors-ligne : la vente est enregistrée en attente et synchronisée au rebond.
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         writeQueue([...readQueue(), payload]);
@@ -457,7 +467,9 @@ export default function SalesPage() {
         return { queued: true };
       }
       try {
-        return await postJson("/api/sales", payload);
+        const result = await postJson<{ saleId?: string; duplicate?: boolean }>("/api/sales", payload);
+        if (!result) throw new Error("Réponse du serveur non confirmée. Vérifiez les ventes récentes avant de recommencer.");
+        return result;
       } catch (e) {
         // Erreur réseau (TypeError) : on met en attente pour synchroniser plus tard.
         if (e instanceof TypeError) {
@@ -469,6 +481,7 @@ export default function SalesPage() {
       }
     },
     onSuccess: async () => {
+      checkoutIdempotencyKey.current = null;
       const sold = cart;
       const soldCustomer = customerName;
       const soldCustomerPhone = customerPhone;
@@ -503,7 +516,9 @@ export default function SalesPage() {
       setLastInvoice({ data: invoiceData, pdf });
       // Imprimante : ticket automatique si connectée.
       if (printer && sold.length > 0) {
-        await doPrint(sold, soldCustomer || "Vendeur").catch(() => {});
+        await doPrint(sold, sellerName || "Vendeur").catch((printError) => {
+          setError(printError instanceof Error ? `Vente enregistrée, mais impression impossible : ${printError.message}` : "Vente enregistrée, mais impression impossible.");
+        });
       }
     },
     onError: (e: Error) => setError(e.message),
@@ -534,7 +549,11 @@ export default function SalesPage() {
           subtitle="USD et CDF gérés séparément — jamais convertis silencieusement.">
           <div className="space-y-3">
             <Field label="Devise de la caisse">
-              <Select value={currency} onChange={(e) => setCurrency(e.target.value as Currency)}>
+              <Select
+                value={currency}
+                disabled={cart.length > 0}
+                onChange={(e) => setCurrency(e.target.value as Currency)}
+              >
                 {CURRENCIES.map((c) => (
                   <option key={c} value={c}>
                     {c === "CDF" ? "CDF — franc congolais" : "USD — dollar américain"}
@@ -542,6 +561,7 @@ export default function SalesPage() {
                 ))}
               </Select>
             </Field>
+            {cart.length > 0 && <p className="text-xs text-muted-foreground">Videz le panier avant de changer de devise afin d’éviter de vendre aux mauvais prix.</p>}
             <div className="flex items-center justify-between rounded-control bg-surface-inset p-2">
               <div className="flex items-center gap-2">
                 {online ? (
@@ -575,13 +595,15 @@ export default function SalesPage() {
       <Reveal delay={0.05}>
         <Card title="Succursale" icon={Store}>
           <Field label="Point de vente">
-            <Select value={branchId} onChange={(e) => setBranchId(e.target.value)}>
+            <Select value={branchId} disabled={cart.length > 0} onChange={(e) => setBranchId(e.target.value)}>
               <option value="">— choisir —</option>
               {branches.data?.map((b) => (
                 <option key={b.id} value={b.id}>{b.name}</option>
               ))}
             </Select>
           </Field>
+          {cart.length > 0 && <p className="mt-2 text-xs text-muted-foreground">Terminez ou videz le panier avant de changer de succursale.</p>}
+          {branches.isError && <div className="mt-2"><ApiErrorText error="Impossible de charger les succursales." /><Button type="button" variant="outline" className="mt-2" onClick={() => void branches.refetch()}>Réessayer</Button></div>}
         </Card>
       </Reveal>
 
@@ -649,7 +671,10 @@ export default function SalesPage() {
         <div className="space-y-6">
           <Reveal delay={0.1}>
             <Card title="Catalogue" subtitle="Appuyez sur + pour ajouter au panier." icon={Package}>
-              <div className="mb-3">
+              <div className="mb-3 space-y-3">
+                <Field label="Rechercher un produit">
+                  <Input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Nom, catégorie ou code-barres…" />
+                </Field>
                 <Field label="Scanner code-barres" hint="Saisissez ou scannez le code-barres pour ajouter le produit.">
                   <div className="flex gap-2">
                     <Input
@@ -667,6 +692,7 @@ export default function SalesPage() {
                       variant="outline"
                       className="shrink-0"
                       loading={searchByBarcode.isPending}
+                      disabled={!barcode.trim() || searchByBarcode.isPending}
                       onClick={() => searchByBarcode.mutate()}
                     >
                       <ScanLine className="size-4" /> Ajouter
@@ -675,12 +701,18 @@ export default function SalesPage() {
                 </Field>
               </div>
               {products.isLoading ? (
-                <div className="flex justify-center py-4"><RefreshCw className="size-4 animate-spin" /></div>
-              ) : (products.data?.length ?? 0) === 0 ? (
-                <EmptyState icon={Package} title="Aucun produit" hint="Créez des produits dans l’administration." />
+                <div className="flex justify-center py-4" role="status"><RefreshCw className="size-4 animate-spin" /><span className="sr-only">Chargement du catalogue</span></div>
+              ) : products.isError ? (
+                <div className="space-y-2 rounded-control border border-danger/30 bg-danger-soft p-3">
+                  <p className="text-sm font-semibold">Le catalogue n’a pas pu être chargé. Aucun produit n’est supposé absent.</p>
+                  <ApiErrorText error={products.error instanceof Error ? products.error.message : "Erreur de chargement du catalogue."} />
+                  <Button type="button" variant="outline" onClick={() => void products.refetch()}>Réessayer</Button>
+                </div>
+              ) : visibleProducts.length === 0 ? (
+                <EmptyState icon={Package} title={productSearch ? "Aucun résultat" : "Aucun produit"} hint={productSearch ? "Essayez un autre nom ou code-barres." : "Créez des produits dans l’administration."} />
               ) : (
                 <ul className="max-h-72 space-y-1 overflow-y-auto pr-1">
-                  {products.data?.map((p) => (
+                  {visibleProducts.map((p) => (
                     <li key={p.id} className="flex items-center justify-between gap-2 rounded-control bg-surface-inset p-2">
                       <div className="flex min-w-0 items-center gap-2">
                         {p.hasImage ? (
@@ -697,6 +729,7 @@ export default function SalesPage() {
                           <p className="text-xs text-muted-foreground">
                             {p.categoryName ? `${p.categoryName} · ` : ""}
                             {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : "prix n/a en " + currency}
+                            {p.totalStock !== null && p.totalStock !== undefined ? ` · stock ${p.totalStock}` : ""}
                           </p>
                         </div>
                       </div>
@@ -718,6 +751,7 @@ export default function SalesPage() {
 
           <Reveal delay={0.14}>
             <Card title="Panier" icon={Receipt}>
+              {cart.length > 0 && <div className="mb-2 flex justify-end"><Button type="button" variant="ghost" className="h-8 px-2 text-xs" onClick={() => { if (window.confirm("Vider le panier en cours ?")) setCart([]); }}><Trash2 className="size-3.5" /> Vider le panier</Button></div>}
               {cart.length === 0 ? (
                 <p className="py-4 text-center text-sm text-muted-foreground">Panier vide.</p>
               ) : (
@@ -817,7 +851,7 @@ export default function SalesPage() {
           <Reveal delay={0.22}>
             <Card title="Valider la vente" icon={Send}>
               <div className="space-y-3">
-                <ApiErrorText error={saveSaleMut.error ? String(saveSaleMut.error) : ""} />
+                <ApiErrorText error={saveSaleMut.error instanceof Error ? saveSaleMut.error.message : ""} />
                 <Field label="Moyen de paiement">
                   <Select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
                     {PAYMENT_METHODS.map((m) => (
@@ -901,6 +935,8 @@ export default function SalesPage() {
               <Card title="Ventes récentes" icon={Receipt}>
                 {sales.isLoading ? (
                   <div className="flex justify-center py-4"><RefreshCw className="size-4 animate-spin" /></div>
+                ) : sales.isError ? (
+                  <div><ApiErrorText error={sales.error instanceof Error ? sales.error.message : "Impossible de charger les ventes."} /><Button type="button" variant="outline" className="mt-2" onClick={() => void sales.refetch()}>Réessayer</Button></div>
                 ) : (sales.data?.length ?? 0) === 0 ? (
                   <p className="py-2 text-sm text-muted-foreground">Aucune vente pour cette succursale.</p>
                 ) : (
@@ -945,7 +981,7 @@ export default function SalesPage() {
                               </Button>
                             </>
                           )}
-                          <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor))}</span>
+                          <span className="text-sm font-bold tabular-nums">{formatAmountIn(Number(s.totalMinor), s.currency)}</span>
                         </div>
                       </li>
                     ))}

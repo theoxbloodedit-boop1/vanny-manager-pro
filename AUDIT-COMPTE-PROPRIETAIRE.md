@@ -1,7 +1,7 @@
 # Audit du compte propriétaire — Vanny Manager Pro
 
 **Branche :** `main`
-**Dernier commit de code :** `ca7bfb6`
+**Dernier commit de code avant la mise à jour :** `ca7bfb6`
 **Périmètre réalisé dans cette passe :** analyse des captures, correction du coffre-fort, durcissement de l’impression Bluetooth BLE, vérifications de code/tests.
 **Important :** audit local du dépôt et tests sur base PostgreSQL jetable; aucune lecture/écriture de la base de production, aucun test physique Bluetooth et aucun contrôle Vercel n’ont été possibles.
 
@@ -52,7 +52,7 @@ Aucun identifiant secret ni valeur d’accès n’a été ajouté. Aucune donné
 
 ## C. Validation
 
-- `vitest run` : **236 tests réussis / 25 fichiers**.
+- `vitest run` : **246 tests réussis / 28 fichiers**.
 - `tsc --noEmit` : réussi.
 - ESLint `src tests` : réussi.
 - `drizzle-kit check` : réussi.
@@ -61,6 +61,18 @@ Aucun identifiant secret ni valeur d’accès n’a été ajouté. Aucune donné
 - Le test Bluetooth est un test logiciel avec caractéristiques simulées; aucun périphérique réel n’était connecté. L’impression réelle et la lecture sur un scanner doivent être validées sur vos appareils/navigateurs.
 
 **Avertissement non bloquant :** Next.js signale la dépréciation de la convention `middleware` au profit de `proxy`.
+
+## Mise à jour — fiabilité du coffre et expérience de vente
+
+Cette mise à jour traite les quatre captures récentes sans toucher aux données ni lancer de migration de production :
+
+- Le Coffre-fort n’affiche plus un état vide trompeur en cas d’échec de chargement; il présente une erreur et un bouton de nouvel essai. Les formulaires conservent leurs valeurs si le serveur refuse l’action, et les réponses HTTP vides/non JSON donnent un message exploitable plutôt qu’une exception `Unexpected end of JSON input`.
+- La vue propriétaire distingue désormais un catalogue/statistique en erreur d’un vrai compte à zéro et permet de relancer le chargement.
+- Le POS gagne une recherche locale, un scan qui exige un code-barres exact (sans ajouter arbitrairement le premier résultat approximatif), un affichage du stock, et empêche de changer de devise ou de succursale avec un panier non vide. Le total des ventes récentes utilise la devise de chaque vente; le ticket imprimé indique le vendeur, pas le nom du client.
+- La file de ventes hors ligne retire les entrées synchronisées par clé idempotente (et non par identité d’objet JSON), évitant qu’elles restent indéfiniment en attente. Une même commande conserve sa clé lors d’une réponse ambiguë afin de prévenir les doublons.
+- La suite de tests complète après cette passe est de **246 tests / 28 fichiers**. TypeScript, ESLint, `drizzle-kit check`, garde PWA et build de production réussissent.
+
+La cause serveur des erreurs de production ne peut toujours pas être confirmée depuis les captures. Vérifier l’état du déploiement et la migration `0016` sur la base réellement attachée au site reste nécessaire; cette mise à jour ne prouve pas que les erreurs serveur disparaîtront après déploiement.
 
 ## D. GitHub et déploiement
 

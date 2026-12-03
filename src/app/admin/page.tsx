@@ -428,7 +428,7 @@ export default function AdminPage() {
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <Stat label="Membres" value={members.data?.length ?? "—"} icon={Users} />
                 <Stat label="Succursales" value={branches.data?.length ?? "—"} icon={Store} tone="neutral" />
-                <Stat label="Produits" value={products.data?.length ?? "—"} icon={Package} tone="neutral" />
+                <Stat label="Produits" value={products.isError ? "Erreur" : products.data?.length ?? "—"} icon={Package} tone={products.isError ? "warning" : "neutral"} />
                 <Stat
                   label="Invitations"
                   value={canSeeInvites ? pendingCount : "—"}
@@ -436,6 +436,12 @@ export default function AdminPage() {
                   tone={pendingCount > 0 ? "warning" : "neutral"}
                 />
               </div>
+              {products.isError && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/30 bg-danger-soft p-3" role="alert">
+                  <p className="text-sm">Le catalogue n’a pas répondu. Ce chiffre n’est pas interprété comme zéro.</p>
+                  <Button type="button" variant="outline" onClick={() => void products.refetch()}>Réessayer</Button>
+                </div>
+              )}
               <Card
                 title="Ventes du jour"
                 subtitle="Le suivi de votre activité commerciale du jour."
@@ -457,7 +463,19 @@ export default function AdminPage() {
                     </p>
                   </div>
                 </div>
-                {salesTodayList.data && salesTodayList.data.length > 0 ? (
+                {salesToday.isError && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/30 bg-danger-soft p-3" role="alert">
+                    <p className="text-sm">Les statistiques de vente sont indisponibles; « — » ne signifie pas zéro.</p>
+                    <Button type="button" variant="outline" onClick={() => void salesToday.refetch()}>Réessayer</Button>
+                  </div>
+                )}
+                {salesTodayList.isError && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-control border border-danger/30 bg-danger-soft p-3" role="alert">
+                    <p className="text-sm">La liste des ventes n’a pas pu être chargée.</p>
+                    <Button type="button" variant="outline" onClick={() => void salesTodayList.refetch()}>Réessayer</Button>
+                  </div>
+                )}
+                {!salesTodayList.isError && salesTodayList.data && salesTodayList.data.length > 0 ? (
                   <ul className="mt-4 space-y-2 border-t border-border pt-4">
                     {salesTodayList.data.map((s) => (
                       <li key={s.id} className="flex items-center justify-between gap-3 text-sm">
@@ -470,11 +488,11 @@ export default function AdminPage() {
                       </li>
                     ))}
                   </ul>
-                ) : (
+                ) : !salesTodayList.isError ? (
                   <p className="mt-4 text-sm text-muted-foreground">
                     Aucune vente enregistrée ce jour.
                   </p>
-                )}
+                ) : null}
               </Card>
               <Card title="Accès rapide" subtitle="Allez à la section souhaitée." icon={KeyRound}>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">

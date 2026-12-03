@@ -8,11 +8,13 @@ import {
   CheckCircle2,
   PiggyBank,
   Plus,
+  RefreshCw,
   Trash2,
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
 import { obligationProgressPercent } from "@/lib/vault";
+import { readApiResponse } from "@/lib/api-response";
 import {
   ApiErrorText,
   Badge,
@@ -90,8 +92,8 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
     queryKey: ["vault"],
     queryFn: async (): Promise<VaultData> => {
       const res = await fetch("/api/vault", { cache: "no-store" });
-      const data = (await res.json()) as VaultData & { message?: string };
-      if (!res.ok) throw new Error(data.message || "Coffre inaccessible");
+      const data = await readApiResponse<VaultData>(res, "Coffre inaccessible");
+      if (!data) throw new Error("Le serveur n’a pas renvoyé les données du coffre. Réessayez.");
       return data;
     },
   });
@@ -99,7 +101,7 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
   const canDeposit = permissions.includes("vault.deposit");
   const canManage = permissions.includes("vault.manage");
 
-  async function post(path: string, body: unknown) {
+  async function post(path: string, body: unknown): Promise<boolean> {
     setBusy(path);
     setError(undefined);
     try {
@@ -108,26 +110,32 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = (await res.json()) as { message?: string };
-      if (!res.ok) throw new Error(data.message || "Action impossible");
+      await readApiResponse(res, "Action impossible");
+      // A successful empty response is valid for some proxies; refresh the ledger
+      // instead of surfacing a misleading JSON parser error to the cashier.
       await qc.invalidateQueries({ queryKey: ["vault"] });
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erreur");
+      return false;
     } finally {
       setBusy(undefined);
     }
   }
 
-  async function del(path: string) {
+  async function del(path: string): Promise<boolean> {
     setBusy(path);
     setError(undefined);
     try {
       const res = await fetch(path, { method: "DELETE" });
-      const data = (await res.json()) as { message?: string };
-      if (!res.ok) throw new Error(data.message || "Action impossible");
+      await readApiResponse(res, "Action impossible");
+      // A successful empty response is valid for some proxies; refresh the ledger
+      // instead of surfacing a misleading JSON parser error to the cashier.
       await qc.invalidateQueries({ queryKey: ["vault"] });
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erreur");
+      return false;
     } finally {
       setBusy(undefined);
     }
@@ -148,9 +156,19 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
       </div>
 
       {vault.isLoading ? (
-        <div className="flex justify-center py-10">
+        <div className="flex justify-center py-10" role="status" aria-label="Chargement du coffre">
           <Spinner />
         </div>
+      ) : vault.isError ? (
+        <Card title="Coffre temporairement indisponible" icon={CalendarClock}>
+          <p className="text-sm text-muted-foreground">
+            Les soldes et obligations ne sont pas affichés pour éviter de confondre une erreur de chargement avec des données vides.
+          </p>
+          <ApiErrorText error={vault.error instanceof Error ? vault.error.message : "Impossible de charger le coffre."} />
+          <Button type="button" variant="outline" className="mt-3" onClick={() => void vault.refetch()}>
+            <RefreshCw className="size-4" /> Réessayer
+          </Button>
+        </Card>
       ) : (
         <>
           {/* Balance */}
@@ -351,23 +369,25 @@ function VaultActions({
 }: {
   canDeposit: boolean;
   busy: boolean;
-  onDeposit: (b: { amountMinor: number; currency: "USD" | "CDF"; note: string | null }) => void;
-  onWithdraw: (b: { amountMinor: number; currency: "USD" | "CDF"; note: string | null }) => void;
+  onDeposit: (b: { amountMinor: number; currency: "USD" | "CDF"; note: string | null }) => Promise<boolean>;
+  onWithdraw: (b: { amountMinor: number; currency: "USD" | "CDF"; note: string | null }) => Promise<boolean>;
 }) {
   const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState<"USD" | "CDF">("USD");
   const [note, setNote] = useState("");
 
-  function submit(kind: "deposit" | "withdraw") {
+  async function submit(kind: "deposit" | "withdraw") {
     const value = Math.round(Number(amount) * 100);
     if (!value || value <= 0) return;
-    (kind === "deposit" ? onDeposit : onWithdraw)({
+    const succeeded = await (kind === "deposit" ? onDeposit : onWithdraw)({
       amountMinor: value,
       currency,
       note: note || null,
     });
-    setAmount("");
-    setNote("");
+    if (succeeded) {
+      setAmount("");
+      setNote("");
+    }
   }
 
   if (!canDeposit) {
@@ -427,7 +447,7 @@ function ObligationForm({
     currency: "USD" | "CDF";
     dueAt: string | null;
     note: string | null;
-  }) => void;
+  }) => Promise<boolean>;
   disabled: boolean;
 }) {
   const [title, setTitle] = useState("");
@@ -436,10 +456,10 @@ function ObligationForm({
   const [currency, setCurrency] = useState<"USD" | "CDF">("USD");
   const [dueAt, setDueAt] = useState("");
 
-  function submit() {
+  async function submit() {
     const value = Math.round(Number(amount) * 100);
     if (!title.trim() || !value || value <= 0) return;
-    onSubmit({
+    const succeeded = await onSubmit({
       title: title.trim(),
       kind,
       amountMinor: value,
@@ -447,9 +467,11 @@ function ObligationForm({
       dueAt: dueAt ? new Date(dueAt).toISOString() : null,
       note: null,
     });
-    setTitle("");
-    setAmount("");
-    setDueAt("");
+    if (succeeded) {
+      setTitle("");
+      setAmount("");
+      setDueAt("");
+    }
   }
 
   return (
