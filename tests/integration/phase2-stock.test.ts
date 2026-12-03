@@ -45,7 +45,7 @@ import { ApiError } from "../../src/server/errors";
 
 const TEST_SECRET = "phase2-stock-secret-not-for-production-0123456789abc";
 
-const { APP_URL, ADMIN_URL } = urlsFor("scratch");
+const { APP_URL, AUTH_URL } = urlsFor("scratch");
 
 let admin: Pool;
 
@@ -118,7 +118,7 @@ beforeAll(async () => {
   admin = await startPostgres("scratch");
   admin.on("error", () => {}); // 57P01 teardown notices
   process.env.DATABASE_URL = APP_URL; // tenant role (RLS-enforced)
-  process.env.AUTH_DATABASE_URL = ADMIN_URL; // owner role (Better Auth)
+  process.env.AUTH_DATABASE_URL = AUTH_URL; // restricted auth-runtime role
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   process.env.MAIL_TRANSPORT = "capture";

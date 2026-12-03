@@ -107,8 +107,10 @@ describe("money", () => {
     expect(() => roundToStep(100, 0)).toThrow(/invalid step/);
   });
 
-  it("formats with the right number of decimals", () => {
+  it("formats minor units using each currency's exponent", () => {
     expect(formatMinor(550, "USD")).toContain("5,50");
+    expect(formatMinor(1250, "USD")).toContain("12,50");
     expect(formatMinor(5000, "CDF")).toContain("5");
+    expect(formatMinor(5000, "CDF")).not.toContain(",00");
   });
 });

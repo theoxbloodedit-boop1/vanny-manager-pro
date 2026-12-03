@@ -58,12 +58,12 @@ async function emailSignup(name: string, email: string) {
   return { headers: new Headers({ cookie }) };
 }
 
-const { APP_URL, ADMIN_URL } = urlsFor("phone");
+const { APP_URL, AUTH_URL } = urlsFor("phone");
 
 beforeAll(async () => {
   admin = await startPostgres("phone");
   process.env.DATABASE_URL = APP_URL;
-  process.env.AUTH_DATABASE_URL = ADMIN_URL;
+  process.env.AUTH_DATABASE_URL = AUTH_URL;
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   process.env.MAIL_TRANSPORT = "capture";

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, and } from "drizzle-orm";
 import { Pool } from "pg";
-import { APP_URL, startPostgres, stopPostgres, seed } from "./pg-harness";
+import { ADMIN_URL, APP_URL, startPostgres, stopPostgres, seed } from "./pg-harness";
 import {
   withTenantDb,
   closeTenantPool,
@@ -331,5 +331,50 @@ describe("new tenant-scoped features — audit, variants and promotions", () => 
         ["55555555-6666-4777-8888-999999999999", ORG_B, PROD_A],
       ),
     ).rejects.toMatchObject({ code: "23503" });
+  });
+});
+
+describe("runtime role guard and forced tenant RLS", () => {
+  it("uses a login role that cannot bypass RLS or own tenant tables", async () => {
+    const { rows } = await admin.query(`
+      SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls,
+             (SELECT count(*)::int FROM pg_class c
+               WHERE c.relowner = r.oid AND c.relrowsecurity) AS rls_tables,
+             (SELECT count(*)::int FROM pg_class c
+               WHERE c.relowner = r.oid AND c.relrowsecurity
+                 AND NOT c.relforcerowsecurity) AS unforced
+        FROM pg_roles r
+       WHERE r.rolname = 'tenant_app'
+    `);
+    expect(rows[0]).toMatchObject({
+      rolcanlogin: true,
+      rolsuper: false,
+      rolbypassrls: false,
+      rls_tables: 0,
+      unforced: 0,
+    });
+    const { rows: tenantTables } = await admin.query(`
+      SELECT count(*)::int AS total,
+             count(*) FILTER (WHERE relforcerowsecurity)::int AS forced
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relkind IN ('r','p') AND c.relrowsecurity
+    `);
+    expect(tenantTables[0].total).toBeGreaterThan(0);
+    expect(tenantTables[0].forced).toBe(tenantTables[0].total);
+  });
+
+  it("fails closed when DATABASE_URL resolves to the schema owner", async () => {
+    const safeUrl = process.env.DATABASE_URL;
+    await closeTenantPool();
+    try {
+      process.env.DATABASE_URL = ADMIN_URL;
+      await expect(withTenantDb(ORG_A, async (db) => db.select().from(products)))
+        .rejects.toThrow(/Unsafe DATABASE_URL role configuration/);
+    } finally {
+      await closeTenantPool();
+      if (safeUrl) process.env.DATABASE_URL = safeUrl;
+      else delete process.env.DATABASE_URL;
+    }
+    expect(await withTenantDb(ORG_A, async (db) => db.select().from(products))).toHaveLength(1);
   });
 });

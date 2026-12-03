@@ -1,8 +1,10 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Phone, Search, UserRoundPlus, Users } from "lucide-react";
+import { Banknote, Phone, Search, UserRoundPlus, Users } from "lucide-react";
+import { formatMinor, type Currency } from "@/lib/money";
+import { parseMajorAmount } from "@/lib/receivables";
 import { ApiErrorText, Avatar, Button, Card, EmptyState, Field, Input, Spinner } from "@/components/ui";
 
 interface Customer {
@@ -11,6 +13,8 @@ interface Customer {
   phone: string | null;
   note?: string | null;
   creditMinor: string | number;
+  creditUsdMinor?: string | number;
+  creditCdfMinor?: string | number;
 }
 
 async function getCustomers(): Promise<Customer[]> {
@@ -20,12 +24,42 @@ async function getCustomers(): Promise<Customer[]> {
   return body as Customer[];
 }
 
+interface BranchOption { id: string; name: string }
+interface ReceivableRow {
+  saleId: string; customerId: string; customerName: string; branchId: string;
+  currency: Currency; dueMinor: number; paidMinor: number; createdAt: string;
+}
+
+async function getBranches(): Promise<BranchOption[]> {
+  const res = await fetch("/api/branches", { cache: "no-store" });
+  const body = await res.json().catch(() => []);
+  if (!res.ok) throw new Error("Impossible de charger les succursales.");
+  return body as BranchOption[];
+}
+
+async function getReceivables(branchId: string): Promise<ReceivableRow[]> {
+  const res = await fetch(`/api/receivables?branchId=${encodeURIComponent(branchId)}`, { cache: "no-store" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || "Impossible de charger les créances.");
+  return body as ReceivableRow[];
+}
+
 export function CustomersPanel({ permissions }: { permissions: string[] }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [notice, setNotice] = useState("");
+  const [branchId, setBranchId] = useState("");
+  const [settlementAmounts, setSettlementAmounts] = useState<Record<string, string>>({});
+  const [settlementMethods, setSettlementMethods] = useState<Record<string, "cash" | "card" | "transfer">>({});
+  const idempotencyKeys = useRef(new Map<string, { fingerprint: string; key: string }>());
+  const [settlementNotice, setSettlementNotice] = useState("");
+  const branchesQuery = useQuery({ queryKey: ["branches"], queryFn: getBranches });
+  const activeBranchId = branchId || branchesQuery.data?.[0]?.id || "";
+  const receivablesQuery = useQuery({
+    queryKey: ["receivables", activeBranchId], queryFn: () => getReceivables(activeBranchId), enabled: Boolean(activeBranchId),
+  });
   const query = useQuery({ queryKey: ["customers"], queryFn: getCustomers });
   const canManage = permissions.includes("customers.manage");
   const visible = useMemo(() => (query.data ?? []).filter((c) =>
@@ -49,6 +83,36 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
       await qc.invalidateQueries({ queryKey: ["customers"] });
     },
   });
+  const settle = useMutation({
+    mutationFn: async (input: { saleId: string; amountMinor: number; paymentMethod: "cash" | "card" | "transfer"; idempotencyKey: string }) => {
+      const res = await fetch(`/api/sales/${input.saleId}/payments`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amountMinor: input.amountMinor, paymentMethod: input.paymentMethod, idempotencyKey: input.idempotencyKey }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.message || "Impossible d’enregistrer le règlement.");
+      return body;
+    },
+    onSuccess: async (_, input) => {
+      setSettlementNotice("Règlement enregistré. Le solde restant est recalculé depuis le registre.");
+      idempotencyKeys.current.delete(input.saleId);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["receivables", activeBranchId] }),
+        qc.invalidateQueries({ queryKey: ["customers"] }),
+      ]);
+    },
+  });
+  const submitSettlement = (row: ReceivableRow) => {
+    const amountMinor = parseMajorAmount(settlementAmounts[row.saleId] ?? "", row.currency);
+    if (amountMinor == null || amountMinor <= 0 || amountMinor > row.dueMinor) return;
+    const paymentMethod = settlementMethods[row.saleId] ?? "transfer";
+    const fingerprint = `${row.saleId}:${amountMinor}:${paymentMethod}`;
+    const prior = idempotencyKeys.current.get(row.saleId);
+    const idempotencyKey = prior?.fingerprint === fingerprint ? prior.key : crypto.randomUUID();
+    idempotencyKeys.current.set(row.saleId, { fingerprint, key: idempotencyKey });
+    setSettlementNotice("");
+    settle.mutate({ saleId: row.saleId, amountMinor, paymentMethod, idempotencyKey });
+  };
 
   return (
     <div className="space-y-5">
@@ -69,10 +133,45 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
           : <ul className="mt-4 divide-y divide-border">
             {visible.map((c) => <li key={c.id} className="flex items-center justify-between gap-3 py-3">
               <div className="flex min-w-0 items-center gap-3"><Avatar name={c.name} className="size-9" /><div className="min-w-0"><p className="truncate text-sm font-semibold">{c.name}</p><p className="flex items-center gap-1 text-xs text-muted-foreground"><Phone className="size-3" />{c.phone || "Pas de téléphone"}</p>{c.note ? <p className="truncate text-xs text-muted-foreground">{c.note}</p> : null}</div></div>
-              {Number(c.creditMinor) > 0 ? <span className="shrink-0 rounded-pill bg-warning-soft px-2.5 py-1 text-xs font-semibold text-warning" title="Solde historique affiché tel qu’enregistré">Crédit enregistré · {new Intl.NumberFormat("fr-FR").format(Number(c.creditMinor))}</span> : null}
+              <div className="flex shrink-0 flex-col items-end gap-1">
+                {Number(c.creditUsdMinor ?? 0) > 0 ? <span className="rounded-pill bg-warning-soft px-2.5 py-1 text-xs font-semibold text-warning">{formatMinor(Number(c.creditUsdMinor), "USD")}</span> : null}
+                {Number(c.creditCdfMinor ?? 0) > 0 ? <span className="rounded-pill bg-warning-soft px-2.5 py-1 text-xs font-semibold text-warning">CDF · {new Intl.NumberFormat("fr-FR").format(Number(c.creditCdfMinor))}</span> : null}
+                {Number(c.creditMinor) > 0 ? <span className="rounded-pill bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground" title="Ancien solde sans devise fiable; non inclus dans les soldes USD/CDF">Ancien solde non ventilé · {new Intl.NumberFormat("fr-FR").format(Number(c.creditMinor))}</span> : null}
+              </div>
             </li>)}
           </ul>}
       </Card>
+      {permissions.includes("sales.credit") ? <Card title="Créances et règlements partiels" subtitle="Chaque versement est enregistré séparément et protégé contre les doublons." icon={Banknote}>
+        <Field label="Succursale">
+          <select className="h-10 w-full rounded-control border border-border bg-surface px-3 text-sm" value={activeBranchId} onChange={(e) => setBranchId(e.target.value)}>
+            {(branchesQuery.data ?? []).map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+          </select>
+        </Field>
+        {branchesQuery.isError ? <ApiErrorText error="Impossible de charger les succursales." /> : null}
+        {receivablesQuery.isLoading ? <div className="flex justify-center py-6"><Spinner /></div>
+          : receivablesQuery.isError ? <div className="mt-3"><ApiErrorText error={receivablesQuery.error instanceof Error ? receivablesQuery.error.message : "Erreur de chargement."} /></div>
+          : (receivablesQuery.data?.length ?? 0) === 0 ? <p className="mt-4 text-sm text-muted-foreground">Aucune créance ouverte dans cette succursale.</p>
+          : <ul className="mt-3 divide-y divide-border">
+            {receivablesQuery.data?.map((row) => {
+              const amountMinor = parseMajorAmount(settlementAmounts[row.saleId] ?? "", row.currency);
+              const method = settlementMethods[row.saleId] ?? "transfer";
+              return <li key={row.saleId} className="space-y-2 py-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div><p className="text-sm font-semibold">{row.customerName}</p><p className="text-xs text-muted-foreground">Vente · {new Date(row.createdAt).toLocaleDateString("fr-FR")}</p></div>
+                  <div className="text-right"><p className="text-sm font-bold text-warning">Solde · {formatMinor(row.dueMinor, row.currency)}</p><p className="text-xs text-muted-foreground">Déjà réglé · {formatMinor(row.paidMinor, row.currency)}</p></div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                  <Input type="number" min="0" step={row.currency === "USD" ? "0.01" : "1"} value={settlementAmounts[row.saleId] ?? ""} onChange={(e) => setSettlementAmounts((current) => ({ ...current, [row.saleId]: e.target.value }))} placeholder={`Montant en ${row.currency}`} aria-label={`Montant du règlement ${row.currency}`} />
+                  <select className="h-10 rounded-control border border-border bg-surface px-3 text-sm" value={method} onChange={(e) => setSettlementMethods((current) => ({ ...current, [row.saleId]: e.target.value as "cash" | "card" | "transfer" }))} aria-label="Mode de règlement">
+                    <option value="transfer">Virement</option><option value="card">Carte / Mobile Money</option><option value="cash">Espèces</option>
+                  </select>
+                  <Button type="button" disabled={settle.isPending || amountMinor == null || amountMinor <= 0 || amountMinor > row.dueMinor} loading={settle.isPending} onClick={() => submitSettlement(row)}>Enregistrer</Button>
+                </div>
+              </li>;
+            })}
+          </ul>}
+        <div className="mt-2"><ApiErrorText error={settle.error instanceof Error ? settle.error.message : ""} />{settlementNotice ? <p role="status" className="text-sm text-success">{settlementNotice}</p> : null}</div>
+      </Card> : null}
       {canManage ? <Card title="Ajouter un client" subtitle="Vous pouvez aussi créer une fiche directement depuis une vente." icon={UserRoundPlus}>
         <form className="grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
           <Field label="Nom"><Input required maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder="Nom du client" /></Field>

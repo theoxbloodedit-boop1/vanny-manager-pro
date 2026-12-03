@@ -3,6 +3,7 @@ import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { cashRegisters, cashSessions } from "../db/schema/cash";
 import { sales } from "../db/schema/sales";
+import { receivablePayments } from "../db/schema/receivables";
 import { activityLog } from "../db/schema/sections";
 import { members } from "../db/schema/auth";
 import { uuidv7 } from "../lib/uuid";
@@ -63,7 +64,9 @@ export async function closeCashSession(headers: Headers, sessionId: string, raw:
     await authorize(db, { userId, permission: "cash.close", branchId: session.branchId });
     if (session.status !== "open") throw new ApiError(409, "INVALID_STATE", "Cette session est déjà fermée.");
     const [totals] = await db.select({ expected: sql<number>`coalesce(sum(case when ${sales.status} = 'completed' then ${sales.totalMinor} - ${sales.discountMinor} when ${sales.status} = 'refunded' then -(${sales.totalMinor} - ${sales.discountMinor}) else 0 end), 0)::bigint` }).from(sales).where(eq(sales.cashSessionId, session.id));
-    const expectedMinor = Number(session.openingFloatMinor) + Number(totals?.expected ?? 0);
+    const [collections] = await db.select({ total: sql<number>`coalesce(sum(${receivablePayments.amountMinor}), 0)::bigint` })
+      .from(receivablePayments).where(eq(receivablePayments.cashSessionId, session.id));
+    const expectedMinor = Number(session.openingFloatMinor) + Number(totals?.expected ?? 0) + Number(collections?.total ?? 0);
     const varianceMinor = body.countedMinor - expectedMinor;
     await db.update(cashSessions).set({ status: "closed", closedAt: new Date(), expectedMinor, countedMinor: body.countedMinor, varianceMinor, note: body.note ?? session.note }).where(eq(cashSessions.id, session.id));
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Caisse fermée", detail: { sessionId, expectedMinor, countedMinor: body.countedMinor, varianceMinor, currency: session.currency } });

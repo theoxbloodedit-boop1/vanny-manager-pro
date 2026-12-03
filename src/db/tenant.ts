@@ -58,6 +58,125 @@ function requireEnv(name: string): string {
 
 let pool: Pool | undefined;
 
+/**
+ * Fail closed before a tenant pool gives out a newly-created connection if
+ * DATABASE_URL is not a dedicated least-privilege runtime role. RLS is not a boundary for a table owner,
+ * superuser, or BYPASSRLS role; FORCE RLS is also required on the tenant tables
+ * so accidental owner connections cannot silently become the normal path.
+ *
+ * This is a runtime guard, not a substitute for provisioning separate DB
+ * principals or reviewing grants. It intentionally checks effective role
+ * memberships and high-risk table privileges, not merely the login's direct
+ * flags.
+ */
+function verifyTenantRuntimeRole(client: PoolClient, done: (error?: Error) => void): void {
+  void client.query<{
+        session_role: string;
+        current_role: string;
+        can_login: boolean;
+        is_superuser: boolean;
+        bypass_rls: boolean;
+        owns_rls_table: boolean;
+        has_privileged_membership: boolean;
+        rls_table_count: number;
+        rls_without_force_count: number;
+        can_truncate_rls_table: boolean;
+        can_trigger_rls_table: boolean;
+      }>(`
+        SELECT
+          session_user::text AS session_role,
+          current_user::text AS current_role,
+          role.rolcanlogin AS can_login,
+          role.rolsuper AS is_superuser,
+          role.rolbypassrls AS bypass_rls,
+          EXISTS (
+            SELECT 1
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public'
+              AND relation.relkind IN ('r', 'p')
+              AND relation.relrowsecurity
+              AND (
+                relation.relowner = role.oid
+                OR pg_has_role(role.oid, relation.relowner, 'MEMBER')
+              )
+          ) AS owns_rls_table,
+          EXISTS (
+            SELECT 1
+            FROM pg_roles AS privileged
+            WHERE (privileged.rolsuper OR privileged.rolbypassrls)
+              AND (
+                privileged.oid = role.oid
+                OR pg_has_role(role.oid, privileged.oid, 'MEMBER')
+              )
+          ) AS has_privileged_membership,
+          (
+            SELECT count(*)::int
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public'
+              AND relation.relkind IN ('r', 'p')
+              AND relation.relrowsecurity
+          ) AS rls_table_count,
+          (
+            SELECT count(*)::int
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public'
+              AND relation.relkind IN ('r', 'p')
+              AND relation.relrowsecurity
+              AND NOT relation.relforcerowsecurity
+          ) AS rls_without_force_count,
+          EXISTS (
+            SELECT 1
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public'
+              AND relation.relkind IN ('r', 'p')
+              AND relation.relrowsecurity
+              AND has_table_privilege(role.rolname, relation.oid, 'TRUNCATE')
+          ) AS can_truncate_rls_table,
+          EXISTS (
+            SELECT 1
+            FROM pg_class AS relation
+            JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+            WHERE namespace.nspname = 'public'
+              AND relation.relkind IN ('r', 'p')
+              AND relation.relrowsecurity
+              AND has_table_privilege(role.rolname, relation.oid, 'TRIGGER')
+          ) AS can_trigger_rls_table
+        FROM pg_roles AS role
+        WHERE role.rolname = current_user
+      `)
+    .then(({ rows }) => {
+      const role = rows[0];
+      if (
+        !role ||
+        role.session_role !== role.current_role ||
+        !role.can_login ||
+        role.is_superuser ||
+        role.bypass_rls ||
+        role.owns_rls_table ||
+        role.has_privileged_membership ||
+        role.rls_table_count === 0 ||
+        role.rls_without_force_count !== 0 ||
+        role.can_truncate_rls_table ||
+        role.can_trigger_rls_table
+      ) {
+        done(
+          new Error(
+            "Unsafe DATABASE_URL role configuration. Tenant access requires a dedicated LOGIN role without SUPERUSER/BYPASSRLS, table ownership, privileged role memberships, TRUNCATE/TRIGGER privileges, and with FORCE RLS on every RLS-enabled public table.",
+          ),
+        );
+        return;
+      }
+      done();
+    })
+    .catch(() => {
+      done(new Error("Could not verify DATABASE_URL role safety; refusing the connection."));
+    });
+}
+
 export function getTenantPool(): Pool {
   if (!pool) {
     pool = new Pool({
@@ -66,7 +185,12 @@ export function getTenantPool(): Pool {
       // Neon's pooler expects short-lived, idle-reaped connections.
       idleTimeoutMillis: Number(process.env.DATABASE_IDLE_MS ?? 30_000),
       connectionTimeoutMillis: Number(process.env.DATABASE_CONNECT_MS ?? 10_000),
+      verify: verifyTenantRuntimeRole,
     });
+    // pg emits this event for idle clients only; query failures reject their
+    // promises. Handle shutdown/network idle-client errors so they cannot
+    // become unhandled process exceptions.
+    pool.on("error", () => {});
   }
   return pool;
 }

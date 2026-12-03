@@ -32,7 +32,8 @@ export type SuiteName =
   | "scratch"
   | "reconnect"
   | "vault"
-  | "pos-reports";
+  | "pos-reports"
+  | "customer-access";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -44,6 +45,7 @@ const PORTS: Record<string, number> = {
   reconnect: 55439,
   vault: 55440,
   "pos-reports": 55441,
+  "customer-access": 55442,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -55,11 +57,13 @@ const DATA_DIRS: Record<string, string> = {
   reconnect: "/tmp/vanny-pg-reconnect",
   vault: "/tmp/vanny-pg-vault",
   "pos-reports": "/tmp/vanny-pg-pos-reports",
+  "customer-access": "/tmp/vanny-pg-customer-access",
 };
 
 export interface HarnessUrls {
   ADMIN_URL: string;
   APP_URL: string;
+  AUTH_URL: string;
 }
 
 export function urlsFor(suite: SuiteName): HarnessUrls {
@@ -67,6 +71,7 @@ export function urlsFor(suite: SuiteName): HarnessUrls {
   return {
     ADMIN_URL: `postgres://postgres:postgres@127.0.0.1:${port}/vanny_integ`,
     APP_URL: `postgres://tenant_app:tenant_app_pw@127.0.0.1:${port}/vanny_integ`,
+    AUTH_URL: `postgres://auth_app:auth_app_pw@127.0.0.1:${port}/vanny_integ`,
   };
 }
 
@@ -126,6 +131,32 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
     `ALTER DEFAULT PRIVILEGES IN SCHEMA public
        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO tenant_app`,
   );
+
+  // Better Auth needs to operate across organization metadata without an
+  // app.org_id transaction context. Mirror the proposed production boundary:
+  // this role is not an owner, has no superuser powers, and receives no grants
+  // on customer/financial/inventory business tables. RLS bypass is confined to
+  // this identity/control-plane credential, never the tenant query role.
+  await admin.query(
+    `CREATE ROLE auth_app LOGIN
+       PASSWORD 'auth_app_pw'
+       NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS`,
+  );
+  await admin.query(`GRANT USAGE ON SCHEMA public TO auth_app`);
+  await admin.query(
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+       "user", "session", "account", "verification", organizations, member,
+       invitation, branches, branch_access
+     TO auth_app`,
+  );
+  await admin.query(
+    `GRANT SELECT, INSERT ON TABLE
+       manual_approvals, operator_token_issuances, operator_token_revocations,
+       billing_events, platform_access_log
+     TO auth_app`,
+  );
+  await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE subscriptions TO auth_app`);
+  await admin.query(`GRANT SELECT ON TABLE products TO auth_app`);
 
   return admin;
 }

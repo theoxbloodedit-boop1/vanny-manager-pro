@@ -33,7 +33,9 @@ export const onboardingSchema = z.object({
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "slug: lowercase alphanumerics and dashes"),
   sector: z.enum(sectorEnum),
   baseCurrency: z.enum(currencyEnum),
-  timezone: z.string().min(1).max(64).default("Africa/Kinshasa"),
+  timezone: z.string().min(1).max(64).refine((value) => {
+    try { new Intl.DateTimeFormat("en-US", { timeZone: value }); return true; } catch { return false; }
+  }, "Fuseau horaire IANA invalide.").default("Africa/Kinshasa"),
   firstBranchName: z.string().min(1).max(120),
 });
 

@@ -34,6 +34,7 @@ import { useBranding } from "@/lib/use-branding";
 import { StockPanel } from "@/components/stock-panel";
 import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
 import { signOut } from "@/lib/auth-client";
+import { formatMinor, type Currency } from "@/lib/money";
 
 /**
  * ADR — TABLEAU DE BORD VENDEUR.
@@ -61,6 +62,7 @@ interface SaleRow {
   id: string;
   sellerName: string | null;
   totalMinor: string;
+  discountMinor: number;
   currency: string;
   paymentMethod: string;
   createdAt: string;
@@ -70,6 +72,8 @@ interface CustomerRow {
   name: string;
   phone: string | null;
   creditMinor: string;
+  creditUsdMinor?: string | number;
+  creditCdfMinor?: string | number;
 }
 interface ProductRow {
   id: string;
@@ -88,7 +92,7 @@ async function get<T>(path: string): Promise<T> {
 }
 
 function formatAmount(minor: number, currency: string): string {
-  return `${new Intl.NumberFormat("fr-FR").format(minor)} ${currency}`;
+  return formatMinor(minor, currency as Currency);
 }
 
 const PAYMENT_LABELS: Record<string, string> = {
@@ -111,9 +115,9 @@ export default function VendeurPage() {
   );
   const approvalBlocked = Boolean(me.data?.organization && !canAccessProtectedFeatures);
 
-  const salesToday = useQuery<{ count: number; totalMinor: number }>({
+  const salesToday = useQuery<{ count: number; totalByCurrency: { USD: number; CDF: number } }>({
     queryKey: ["vendeur-sales-today"],
-    queryFn: () => get<{ count: number; totalMinor: number }>("/api/sales?stats=today&mine=1"),
+    queryFn: () => get<{ count: number; totalByCurrency: { USD: number; CDF: number } }>("/api/sales?stats=today&mine=1"),
     enabled: canAccessProtectedFeatures,
   });
   const salesList = useQuery<SaleRow[]>({
@@ -197,8 +201,7 @@ export default function VendeurPage() {
   const brandName = org.brandName ?? org.name;
   const brandLogo: string | null = branding?.logoUrl ?? org.logoUrl ?? null;
 
-  // Derniere devise/vente pour l'affichage des totaux (heuristique : CDF sauf evidence).
-  const total = salesToday.data?.totalMinor ?? 0;
+  // La caisse conserve les devises séparées : aucun total USD/CDF n'est additionné.
   const currency = salesList.data?.[0]?.currency ?? "CDF";
 
   return (
@@ -254,8 +257,10 @@ export default function VendeurPage() {
                   />
                   <Stat
                     icon={TrendingUp}
-                    label={`Total vendu (${currency})`}
-                    value={formatAmount(total, currency)}
+                    label="Total vendu aujourd’hui"
+                    value={salesToday.data
+                      ? `USD ${formatAmount(salesToday.data.totalByCurrency.USD, "USD")} · CDF ${formatAmount(salesToday.data.totalByCurrency.CDF, "CDF")}`
+                      : "—"}
                     tone="warning"
                   />
                 </div>
@@ -304,7 +309,7 @@ export default function VendeurPage() {
                               {new Date(s.createdAt).toLocaleString("fr-FR")} · {PAYMENT_LABELS[s.paymentMethod] ?? s.paymentMethod}
                             </p>
                           </div>
-                          <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor), s.currency)}</span>
+                          <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor) - Number(s.discountMinor), s.currency)}</span>
                         </li>
                       ))}
                     </ul>
@@ -332,7 +337,7 @@ export default function VendeurPage() {
                             {new Date(s.createdAt).toLocaleString("fr-FR")} · {PAYMENT_LABELS[s.paymentMethod] ?? s.paymentMethod}
                           </p>
                         </div>
-                        <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor), s.currency)}</span>
+                        <span className="text-sm font-bold tabular-nums">{formatAmount(Number(s.totalMinor) - Number(s.discountMinor), s.currency)}</span>
                       </li>
                     ))}
                   </ul>
@@ -437,9 +442,11 @@ export default function VendeurPage() {
                             </p>
                           </div>
                         </div>
-                        {Number(c.creditMinor) > 0 ? (
-                          <Badge tone="warning">Crédit : {formatAmount(Number(c.creditMinor), currency)}</Badge>
-                        ) : null}
+                        <div className="flex flex-col items-end gap-1">
+                          {Number(c.creditUsdMinor ?? 0) > 0 ? <Badge tone="warning">USD · {formatAmount(Number(c.creditUsdMinor), "USD")}</Badge> : null}
+                          {Number(c.creditCdfMinor ?? 0) > 0 ? <Badge tone="warning">CDF · {formatAmount(Number(c.creditCdfMinor), "CDF")}</Badge> : null}
+                          {Number(c.creditMinor) > 0 ? <span className="text-[10px] text-muted-foreground" title="Ancien solde sans devise fiable">Ancien solde non ventilé · {Number(c.creditMinor)}</span> : null}
+                        </div>
                       </li>
                     ))}
                   </ul>

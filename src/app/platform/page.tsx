@@ -35,7 +35,7 @@ import {
  * The "SaaS admin" surface for the platform operator (your account,
  * theoxbloodedit@gmail.com). Four tabs:
  *   - Vue d'ensemble : platform-wide stats (orgs, members, branches,
- *     products, plan distribution, 30-day revenue).
+ *     products, plan distribution; SaaS collections are shown as uninstrumented until a payment provider is connected).
  *   - Organisations : every tenant with a business summary + subscription,
  *     and a detail drill-down (members, branches, product count, billing).
  *   - Facturation : the append-only billing ledger + per-org subscription
@@ -57,7 +57,6 @@ interface Stats {
   totalBranches: number;
   totalProducts: number;
   plans: Record<string, number>;
-  revenue30dMinor: number;
 }
 
 interface OrgRow {
@@ -377,10 +376,10 @@ export default function PlatformPage() {
                   <Stat label="Succursales" value={stats.data?.totalBranches ?? 0} icon={Store} />
                   <Stat label="Produits" value={stats.data?.totalProducts ?? 0} icon={Package} />
                   <Stat
-                    label="CA 30 jours"
-                    value={formatMinor(stats.data?.revenue30dMinor ?? 0, "USD")}
+                    label="Encaissements SaaS"
+                    value="Non instrumentés"
                     icon={Receipt}
-                    tone="warning"
+                    tone="neutral"
                   />
                   <Stat
                     label="Plans payants"
