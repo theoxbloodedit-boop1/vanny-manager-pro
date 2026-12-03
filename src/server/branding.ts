@@ -24,6 +24,7 @@ import { organizations } from "../db/schema/org";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
+import { validateImageDataUrl } from "./images";
 
 /** Max logo size: 1.5 MB (data URL). Keeps the DB row + render cheap. */
 const MAX_LOGO_BYTES = 1_500_000;
@@ -32,14 +33,18 @@ const MAX_LOGO_BYTES = 1_500_000;
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 
 const brandingBody = z.object({
-  brandName: z.string().min(1).max(120).optional(),
+  brandName: z.string().min(1).max(120).nullable().optional(),
   logoUrl: z.string().max(4_000_000).nullable().optional(),
+  invoiceSignatureUrl: z.string().max(4_000_000).nullable().optional(),
+  invoicePhone: z.string().trim().max(32).nullable().optional(),
   brandColor: z.string().max(16).nullable().optional(),
 });
 
 export interface Branding {
   brandName: string | null;
   logoUrl: string | null;
+  invoiceSignatureUrl: string | null;
+  invoicePhone: string | null;
   brandColor: string | null;
   themeId: string | null;
 }
@@ -54,6 +59,7 @@ export async function getOrgBranding(headers: Headers): Promise<Branding> {
         logoUrl: organizations.logoUrl,
         brandColor: organizations.brandColor,
         themeId: organizations.themeId,
+        settings: organizations.settings,
       })
       .from(organizations)
       .where(eq(organizations.id, orgId))
@@ -63,6 +69,8 @@ export async function getOrgBranding(headers: Headers): Promise<Branding> {
   return {
     brandName: row?.brandName ?? null,
     logoUrl: row?.logoUrl ?? null,
+    invoiceSignatureUrl: typeof row?.settings?.invoiceSignatureUrl === "string" ? row.settings.invoiceSignatureUrl : null,
+    invoicePhone: typeof row?.settings?.invoicePhone === "string" ? row.settings.invoicePhone : null,
     brandColor: row?.brandColor ?? null,
     themeId: row?.themeId ?? null,
   };
@@ -156,16 +164,30 @@ export async function setOrgBranding(
     }
   }
 
-  // Validate logo (fail-closed).
+  // Validate logo and invoice signature (fail-closed).
   const logo = validateLogo(body.logoUrl);
+  const invoiceSignature = body.invoiceSignatureUrl === undefined
+    ? undefined
+    : validateImageDataUrl(body.invoiceSignatureUrl);
 
   const { userId, orgId } = await requireActiveOrg(headers);
   await withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "org.settings.manage" });
     const patch: Record<string, unknown> = {};
-    if (body.brandName !== undefined) patch.brandName = body.brandName.trim();
+    if (body.brandName !== undefined) patch.brandName = body.brandName?.trim() || null;
     if (body.logoUrl !== undefined) patch.logoUrl = logo;
     if (body.brandColor !== undefined) patch.brandColor = color;
+    if (body.invoiceSignatureUrl !== undefined || body.invoicePhone !== undefined) {
+      const current = await db
+        .select({ settings: organizations.settings })
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .limit(1);
+      const settings = { ...(current[0]?.settings ?? {}) };
+      if (body.invoiceSignatureUrl !== undefined) settings.invoiceSignatureUrl = invoiceSignature;
+      if (body.invoicePhone !== undefined) settings.invoicePhone = body.invoicePhone?.trim() || null;
+      patch.settings = settings;
+    }
     await db
       .update(organizations)
       .set(patch)

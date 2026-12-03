@@ -24,6 +24,8 @@ import { getJson, patchJson } from "@/lib/http-client";
 interface Branding {
   brandName: string | null;
   logoUrl: string | null;
+  invoiceSignatureUrl: string | null;
+  invoicePhone: string | null;
   brandColor: string | null;
   themeId: string | null;
 }
@@ -42,9 +44,12 @@ const ACCENT_PRESETS = [
 
 export function BrandingPanel() {
   const fileRef = useRef<HTMLInputElement>(null);
+  const signatureRef = useRef<HTMLInputElement>(null);
   const [branding, setBranding] = useState<Branding | null>(null);
   const [brandName, setBrandName] = useState("");
   const [logoData, setLogoData] = useState<string | null>(null);
+  const [signatureData, setSignatureData] = useState<string | null>(null);
+  const [invoicePhone, setInvoicePhone] = useState("");
   const [color, setColor] = useState("#0b5cff");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -55,6 +60,8 @@ export function BrandingPanel() {
       setBranding(b);
       setBrandName(b.brandName ?? "");
       setLogoData(b.logoUrl);
+      setSignatureData(b.invoiceSignatureUrl);
+      setInvoicePhone(b.invoicePhone ?? "");
       setColor(b.brandColor ?? "#0b5cff");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Chargement impossible");
@@ -92,6 +99,25 @@ export function BrandingPanel() {
     reader.readAsDataURL(file);
   }
 
+  function onSignatureFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_LOGO_MB * 1024 * 1024) {
+      setError(`Signature trop lourde (max ${MAX_LOGO_MB} MB).`);
+      return;
+    }
+    if (file.type !== "image/png" && file.type !== "image/jpeg") {
+      setError("La signature doit être au format PNG ou JPG.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setSignatureData(reader.result as string);
+      setError(undefined);
+    };
+    reader.readAsDataURL(file);
+  }
+
   async function save() {
     setBusy(true);
     setError(undefined);
@@ -99,11 +125,15 @@ export function BrandingPanel() {
       const b = await patchJson<Branding>("/api/org/branding", {
         brandName: brandName.trim() || null,
         logoUrl: logoData,
+        invoiceSignatureUrl: signatureData,
+        invoicePhone: invoicePhone.trim() || null,
         brandColor: color,
       });
       setBranding(b);
       setBrandName(b.brandName ?? "");
       setLogoData(b.logoUrl);
+      setSignatureData(b.invoiceSignatureUrl);
+      setInvoicePhone(b.invoicePhone ?? "");
       setColor(b.brandColor ?? "#0b5cff");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Sauvegarde impossible");
@@ -115,7 +145,7 @@ export function BrandingPanel() {
   return (
     <Card
       title="Identité de marque"
-      subtitle="Personnalisez l'espace de votre boutique : logo, nom, couleur."
+      subtitle="Personnalisez votre espace et vos factures : logo, nom, couleur, téléphone boutique et signature."
       icon={Palette}
     >
       <div className="space-y-5">
@@ -163,6 +193,26 @@ export function BrandingPanel() {
               />
             </Field>
           </div>
+        </div>
+
+        {/* Invoice details */}
+        <div className="space-y-4 rounded-card border border-border bg-surface-inset p-4">
+          <Field label="Téléphone de la boutique sur les factures" hint="Le numéro de la succursale sélectionnée sur la vente reste prioritaire.">
+            <Input type="tel" maxLength={32} value={invoicePhone} onChange={(e) => setInvoicePhone(e.target.value)} placeholder="+243…" />
+          </Field>
+          <Field label="Signature sur les factures" hint="Importez une signature PNG ou JPG (fond transparent conseillé). Elle sera ajoutée au bas des factures PDF.">
+            <div className="flex flex-wrap items-center gap-3">
+              {signatureData ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={signatureData} alt="Aperçu de la signature" className="h-14 max-w-44 rounded-control border border-border bg-white object-contain p-1" />
+              ) : <span className="text-sm text-muted-foreground">Aucune signature configurée</span>}
+              <input ref={signatureRef} type="file" accept="image/png,image/jpeg" onChange={onSignatureFile} className="hidden" />
+              <Button type="button" variant="outline" className="min-h-10 px-3 text-xs" onClick={() => signatureRef.current?.click()}>
+                <ImagePlus className="size-3.5" aria-hidden /> {signatureData ? "Changer" : "Importer"}
+              </Button>
+              {signatureData && <Button type="button" variant="ghost" className="min-h-10 px-3 text-xs text-accent" onClick={() => setSignatureData(null)}><Trash2 className="size-3.5" aria-hidden /> Supprimer</Button>}
+            </div>
+          </Field>
         </div>
 
         {/* Accent color */}

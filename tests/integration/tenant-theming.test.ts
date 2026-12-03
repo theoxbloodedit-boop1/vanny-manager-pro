@@ -11,6 +11,7 @@ import {
   inviteMember,
 } from "../../src/server/members";
 import { setOrganizationTheme } from "../../src/server/theme";
+import { getOrgBranding, setOrgBranding } from "../../src/server/branding";
 import { takeCapturedMails } from "../../src/server/email";
 
 /**
@@ -125,6 +126,33 @@ describe("tenant theming (ADR-0015)", () => {
       expect(row.rows[0].theme_id).toBe("ember-noir");
     } finally {
       c.release();
+    }
+  });
+
+  it("owner configures invoice phone/signature without overwriting other org settings", async () => {
+    const c = await admin.connect();
+    try {
+      await c.query(`UPDATE organizations SET settings = '{"preserve":"yes"}'::jsonb WHERE id = $1`, [orgId]);
+    } finally {
+      c.release();
+    }
+
+    const tinyPng = "data:image/png;base64,iVBORw0KGgo=";
+    const updated = await setOrgBranding(owner.headers, {
+      brandName: "Ma boutique",
+      invoicePhone: "+243 970 000 000",
+      invoiceSignatureUrl: tinyPng,
+    });
+    expect(updated.invoicePhone).toBe("+243 970 000 000");
+    expect(updated.invoiceSignatureUrl).toBe(tinyPng);
+    expect((await getOrgBranding(owner.headers)).brandName).toBe("Ma boutique");
+
+    const check = await admin.connect();
+    try {
+      const row = await check.query(`SELECT settings FROM organizations WHERE id = $1`, [orgId]);
+      expect(row.rows[0].settings).toMatchObject({ preserve: "yes", invoicePhone: "+243 970 000 000", invoiceSignatureUrl: tinyPng });
+    } finally {
+      check.release();
     }
   });
 
