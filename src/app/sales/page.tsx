@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import {
   useQuery,
   useMutation,
@@ -41,6 +41,7 @@ import { Reveal } from "@/components/motion";
 import {
   connectPrinter,
   disconnectPrinter,
+  getBluetoothAvailability,
   printTicket,
   buildTicket,
   type PrinterDevice,
@@ -181,6 +182,8 @@ export default function SalesPage() {
   const [error, setError] = useState("");
   const [printer, setPrinter] = useState<PrinterDevice | null>(null);
   const [printerName, setPrinterName] = useState<string>("");
+  const [bluetoothAvailable, setBluetoothAvailable] = useState<boolean | null>(null);
+  const intentionalPrinterDisconnect = useRef(false);
   const [currency, setCurrency] = useState<Currency>("CDF");
   const [paymentMethod, setPaymentMethod] = useState<string>("cash");
   const [discountInput, setDiscountInput] = useState<string>("");
@@ -228,6 +231,25 @@ export default function SalesPage() {
       window.removeEventListener("offline", onOffline);
     };
   }, [flushQueue]);
+
+  useEffect(() => {
+    void getBluetoothAvailability()
+      .then(setBluetoothAvailable)
+      .catch(() => setBluetoothAvailable(false));
+  }, []);
+
+  useEffect(() => {
+    if (!printer) return;
+    const onDisconnected = () => {
+      setPrinter(null);
+      setPrinterName("");
+      if (!intentionalPrinterDisconnect.current) {
+        setError("La connexion Bluetooth à l’imprimante a été interrompue.");
+      }
+    };
+    printer.device.addEventListener("gattserverdisconnected", onDisconnected);
+    return () => printer.device.removeEventListener("gattserverdisconnected", onDisconnected);
+  }, [printer]);
 
   const flushQueueMut = useMutation({
     mutationFn: async () => flushQueue(),
@@ -331,9 +353,15 @@ export default function SalesPage() {
 
   const disconnectPrinterMut = useMutation({
     mutationFn: async () => {
+      intentionalPrinterDisconnect.current = true;
       await disconnectPrinter(printer);
       setPrinter(null);
       setPrinterName("");
+      intentionalPrinterDisconnect.current = false;
+    },
+    onError: (e: Error) => {
+      intentionalPrinterDisconnect.current = false;
+      setError(e.message);
     },
   });
 
@@ -361,6 +389,23 @@ export default function SalesPage() {
 
   const printMut = useMutation({
     mutationFn: () => doPrint(cart, customerName || "Vendeur"),
+    onError: (e: Error) => setError(e.message),
+  });
+
+  const testPrintMut = useMutation({
+    mutationFn: async () => {
+      if (!printer) throw new Error("Connectez l’imprimante BLE avant le test.");
+      const lines = buildTicket({
+        orgName: "TEST IMPRIMANTE",
+        branchName: branches.data?.find((b) => b.id === branchId)?.name ?? "Point de vente",
+        dateLabel: new Date().toLocaleString("fr-FR"),
+        items: [],
+        total: "0",
+        payment: "TEST",
+        seller: sellerName,
+      });
+      await printTicket(printer, "TEST DE CONNEXION", lines);
+    },
     onError: (e: Error) => setError(e.message),
   });
 
@@ -551,6 +596,13 @@ export default function SalesPage() {
                 {printer ? `Connectée : ${printerName}` : "Non connectée"}
               </span>
             </div>
+            <p className="text-xs text-muted-foreground">
+              {bluetoothAvailable === false
+                ? "Web Bluetooth indisponible ici : utilisez HTTPS et Chrome/Edge sur une plateforme compatible BLE."
+                : bluetoothAvailable === true
+                  ? "Bluetooth disponible. Seules les imprimantes BLE exposant le service ESC/POS pris en charge sont compatibles."
+                  : "État radio inconnu ou non exposé par le navigateur; la compatibilité sera vérifiée à la connexion."}
+            </p>
             <div className="flex gap-2">
               {!printer ? (
                 <Button
@@ -563,6 +615,14 @@ export default function SalesPage() {
                 </Button>
               ) : (
                 <>
+                  <Button
+                    variant="outline"
+                    onClick={() => testPrintMut.mutate()}
+                    loading={testPrintMut.isPending}
+                    disabled={testPrintMut.isPending}
+                  >
+                    Tester l’impression
+                  </Button>
                   <Button
                     onClick={() => printMut.mutate()}
                     loading={printMut.isPending}

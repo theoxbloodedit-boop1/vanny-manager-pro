@@ -1,87 +1,171 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 /**
- * Bluetooth thermal printer (mini imprimante de vente) via the Web Bluetooth
- * API. Used by the point-of-sale screen so a seller can connect a small
- * receipt printer and print a sale ticket — entirely from the phone/browser.
+ * Bluetooth LE thermal printers via Web Bluetooth and ESC/POS.
  *
- * Prints ESC/POS commands, the standard for the vast majority of mini
- * thermal printers (Xprinter, Zjiang, etc.). The printer is discovered by
- * Bluetooth and connected through its GATT printer service.
- *
- * NOTE: Web Bluetooth requires a secure context (HTTPS / localhost) and a
- * Chromium-based browser (Chrome, Edge, …) on the device. The connection
- * is requested in response to a user gesture (the connect button).
+ * This is intentionally GATT-only: Web Bluetooth cannot connect to Bluetooth
+ * Classic/SPP printers. The peripheral must expose the supported printer
+ * service and a writable characteristic; an operating-system pairing alone
+ * is not enough.
  */
-
-// GATT service used by most thermal printers (Imprimante / POS).
 const PRINTER_SERVICE = "000018f0-0000-1000-8000-00805f9b34fb";
-// Write characteristic (write with response). Some printers only expose
-// write-without-response; we try both and fall back gracefully.
 const WRITE_CHAR = "00002af1-0000-1000-8000-00805f9b34fb";
 const WRITE_NO_RESP_CHAR = "00002af2-0000-1000-8000-00805f9b34fb";
+const BLE_SAFE_CHUNK_BYTES = 20;
 
-export interface PrinterDevice {
-  device: any;
-  server: any;
-  characteristic: any;
+interface GattCharacteristicLike {
+  uuid: string;
+  properties?: { write?: boolean; writeWithoutResponse?: boolean };
+  writeValueWithResponse?: (value: BufferSource) => Promise<void>;
+  writeValueWithoutResponse?: (value: BufferSource) => Promise<void>;
 }
 
-/** Request a Bluetooth device and connect to its printer service. */
+interface GattServiceLike {
+  uuid: string;
+  getCharacteristics: () => Promise<GattCharacteristicLike[]>;
+}
+
+interface GattServerLike {
+  connected: boolean;
+  getPrimaryServices: () => Promise<GattServiceLike[]>;
+}
+
+interface BluetoothDeviceLike extends EventTarget {
+  name?: string | null;
+  gatt?: {
+    connected: boolean;
+    connect: () => Promise<GattServerLike>;
+    disconnect: () => void;
+  };
+}
+
+interface BluetoothLike {
+  requestDevice: (options: {
+    acceptAllDevices: boolean;
+    optionalServices: string[];
+  }) => Promise<BluetoothDeviceLike>;
+  getAvailability?: () => Promise<boolean>;
+}
+
+/** Return false for unsupported/insecure contexts, null when radio status is unknown. */
+export async function getBluetoothAvailability(): Promise<boolean | null> {
+  if (typeof navigator === "undefined" || typeof window === "undefined" || !window.isSecureContext) {
+    return false;
+  }
+  const bluetooth = (navigator as Navigator & { bluetooth?: BluetoothLike }).bluetooth;
+  if (!bluetooth) return false;
+  if (!bluetooth.getAvailability) return null;
+  return bluetooth.getAvailability();
+}
+
+export interface PrinterDevice {
+  device: BluetoothDeviceLike;
+  server: GattServerLike;
+  characteristic: GattCharacteristicLike;
+}
+
+/** Select only a writable GATT characteristic from the known printer service. */
+export async function findPrinterCharacteristic(
+  services: GattServiceLike[],
+): Promise<GattCharacteristicLike | undefined> {
+  const printerService = services.find((service) => service.uuid.toLowerCase() === PRINTER_SERVICE);
+  if (!printerService) return undefined;
+  const characteristics = await printerService.getCharacteristics();
+  const writable = characteristics.filter((characteristic) =>
+    (characteristic.properties?.write && characteristic.writeValueWithResponse) ||
+    (characteristic.properties?.writeWithoutResponse && characteristic.writeValueWithoutResponse),
+  );
+  // Prefer the documented no-response/write UUIDs, then any actually-writable
+  // characteristic in this known printer service.
+  return (
+    writable.find((candidate) => candidate.uuid.toLowerCase() === WRITE_NO_RESP_CHAR) ??
+    writable.find((candidate) => candidate.uuid.toLowerCase() === WRITE_CHAR) ??
+    writable[0]
+  );
+}
+
+/** Request a BLE device and connect to its supported ESC/POS GATT service. */
 export async function connectPrinter(): Promise<PrinterDevice> {
-  if (typeof navigator === "undefined" || !("bluetooth" in navigator)) {
+  if (
+    typeof navigator === "undefined" ||
+    !("bluetooth" in navigator) ||
+    !window.isSecureContext
+  ) {
     throw new Error(
-      "Web Bluetooth n’est pas supporté sur ce navigateur. Utilisez Chrome/Edge sur Android.",
+      "Bluetooth BLE nécessite un navigateur compatible et une connexion HTTPS. Utilisez Chrome ou Edge sur un appareil compatible.",
     );
   }
 
-  const device = await (navigator as any).bluetooth.requestDevice({
+  const bluetooth = (navigator as Navigator & { bluetooth?: BluetoothLike }).bluetooth;
+  if (!bluetooth?.requestDevice) {
+    throw new Error("Web Bluetooth n’est pas disponible dans ce navigateur ou sur cet appareil.");
+  }
+
+  const device = await bluetooth.requestDevice({
     acceptAllDevices: true,
     optionalServices: [PRINTER_SERVICE],
   });
+  if (!device.gatt) throw new Error("Cet appareil ne fournit pas de connexion Bluetooth GATT.");
 
-  const server = await device.gatt.connect();
-  const services = await server.getPrimaryServices();
-
-  // Find the printer service + a writable characteristic.
-  let printerService = null;
-  for (const svc of services) {
-    if (svc.uuid.toLowerCase() === PRINTER_SERVICE) {
-      printerService = svc;
-      break;
+  let server: GattServerLike;
+  try {
+    server = await device.gatt.connect();
+    const services = (await server.getPrimaryServices()) as GattServiceLike[];
+    const printerService = services.find((service) => service.uuid.toLowerCase() === PRINTER_SERVICE);
+    if (!printerService) {
+      throw new Error(
+        "Imprimante non compatible : service BLE ESC/POS pris en charge introuvable. Les imprimantes Bluetooth Classic/SPP nécessitent une application native ou un pont local.",
+      );
     }
-  }
-  if (!printerService) {
-    printerService = services[0];
-  }
 
-  const characteristics = await printerService.getCharacteristics();
-  let characteristic = characteristics.find((c: any) =>
-    [WRITE_CHAR, WRITE_NO_RESP_CHAR].includes(c.uuid.toLowerCase()),
-  );
-  if (!characteristic) {
-    // Fallback: any characteristic that supports write.
-    characteristic = characteristics.find((c: any) =>
-      (c.properties?.write || c.properties?.writeWithoutResponse),
-    );
-  }
-  if (!characteristic) {
-    await device.gatt.disconnect();
-    throw new Error("Aucune caractéristique d’écriture trouvée sur l’imprimante.");
-  }
+    const characteristic = await findPrinterCharacteristic(services);
 
-  return { device, server, characteristic };
+    if (!characteristic) {
+      throw new Error("Aucune caractéristique BLE d’écriture compatible n’est exposée par l’imprimante.");
+    }
+    return { device, server, characteristic };
+  } catch (error) {
+    if (device.gatt?.connected) device.gatt.disconnect();
+    throw error;
+  }
 }
 
 /** Disconnect the printer. */
 export async function disconnectPrinter(printer: PrinterDevice | null): Promise<void> {
   if (printer?.device?.gatt?.connected) {
-    await printer.device.gatt.disconnect();
+    printer.device.gatt.disconnect();
   }
 }
 
-/** Send raw bytes to the printer. */
+/** Send raw bytes using the characteristic's supported write mode. */
+export async function writePrinterBytes(
+  characteristic: GattCharacteristicLike,
+  bytes: Uint8Array,
+  chunkBytes = BLE_SAFE_CHUNK_BYTES,
+): Promise<void> {
+  if (!Number.isInteger(chunkBytes) || chunkBytes < 1) {
+    throw new Error("Taille de paquet Bluetooth invalide.");
+  }
+  const writeWithoutResponse =
+    characteristic.properties?.writeWithoutResponse && characteristic.writeValueWithoutResponse
+      ? characteristic.writeValueWithoutResponse.bind(characteristic)
+      : undefined;
+  const writeWithResponse =
+    characteristic.properties?.write && characteristic.writeValueWithResponse
+      ? characteristic.writeValueWithResponse.bind(characteristic)
+      : undefined;
+  const write = writeWithoutResponse ?? writeWithResponse;
+  if (!write) throw new Error("La connexion n’expose aucun mode d’écriture compatible.");
+
+  for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+    const packet = bytes.slice(offset, Math.min(offset + chunkBytes, bytes.length));
+    await write(packet.buffer as ArrayBuffer);
+  }
+}
+
 async function writeBytes(printer: PrinterDevice, bytes: Uint8Array): Promise<void> {
-  await printer.characteristic.writeValueWithoutResponse(bytes);
+  if (!printer.device?.gatt?.connected) {
+    throw new Error("La connexion à l’imprimante a été perdue. Reconnectez-la puis réessayez.");
+  }
+  await writePrinterBytes(printer.characteristic, bytes);
 }
 
 /** Encode a string to UTF-8 bytes. */
