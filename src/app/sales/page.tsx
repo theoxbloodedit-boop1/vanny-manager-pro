@@ -41,6 +41,7 @@ import {
 } from "@/components/ui";
 import { Reveal } from "@/components/motion";
 import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
+import { OrgAccessBanner, OrgSuspendedScreen, type ClientAccess } from "@/components/org-access-notice";
 import {
   connectPrinter,
   disconnectPrinter,
@@ -271,6 +272,8 @@ export default function SalesPage() {
     user?: { name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
     role?: string | null;
     permissions?: string[];
+    organization?: { name?: string; brandName?: string | null } | null;
+    access?: ClientAccess | null;
   }>({
     queryKey: ["me"],
     queryFn: () => getJson("/api/me"),
@@ -549,6 +552,10 @@ export default function SalesPage() {
     onError: (e: Error) => setError(e.message),
   });
 
+  if (me.data?.access?.level === "suspended") {
+    return <OrgSuspendedScreen access={me.data.access} orgName={me.data.organization?.brandName ?? me.data.organization?.name} />;
+  }
+
   return (
     <div className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
       <Reveal>
@@ -577,6 +584,7 @@ export default function SalesPage() {
         </div>
       </Reveal>
 
+      <OrgAccessBanner access={me.data?.access} />
       {approvalBlocked && <ApprovalBlockedNotice />}
 
       {/* Caisse : devise + statut hors-ligne */}

@@ -346,7 +346,7 @@ export default function PlatformPage() {
           {data && view === "payments" && <PaymentsView data={data} refresh={refresh} />}
           {data && view === "followups" && <FollowupsView data={data} open={setOpenOrg} refresh={refresh} />}
           {data && view === "audit" && <AuditView data={data} />}
-          {data && view === "plans" && <PlansView data={data} />}
+          {data && view === "plans" && <PlansView data={data} refresh={refresh} />}
         </main>
       </div>
 

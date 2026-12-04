@@ -141,6 +141,13 @@
       "when": 1795724010000,
       "tag": "0020_platform_crm",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795724011000,
+      "tag": "0021_crm_access_control",
+      "breakpoints": true
     }
   ]
 }

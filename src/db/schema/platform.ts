@@ -7,6 +7,7 @@ import {
   timestamp,
   index,
   uniqueIndex,
+  jsonb,
 } from "drizzle-orm/pg-core";
 import {
   billingEventActionEnum,
@@ -167,6 +168,10 @@ export const platformPayments = pgTable(
     operatorId: text("operator_id").notNull(),
     note: text("note"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Migration 0021: subscription state this payment replaced (exact reversal). */
+    periodEndBefore: timestamp("period_end_before", { withTimezone: true }),
+    periodEndAfter: timestamp("period_end_after", { withTimezone: true }),
+    statusBefore: text("status_before"),
   },
   (t) => [
     index("platform_payments_org_idx").on(t.orgId),
@@ -200,3 +205,15 @@ export const platformClientNotes = pgTable(
 
 export type PlatformPayment = typeof platformPayments.$inferSelect;
 export type PlatformClientNote = typeof platformClientNotes.$inferSelect;
+
+/**
+ * Platform settings editable from the console (migration 0021): plan prices,
+ * trial length, grace period, support contact. One JSON document per key.
+ * Platform-only (RLS FORCE, no policy).
+ */
+export const platformSettings = pgTable("platform_settings", {
+  key: text("key").primaryKey(),
+  value: jsonb("value").$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedBy: text("updated_by"),
+});

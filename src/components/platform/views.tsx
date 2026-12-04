@@ -17,6 +17,7 @@ import {
   MoreVertical,
   Plus,
   Receipt,
+  Settings2,
   ShieldCheck,
   ShoppingCart,
   TrendingUp,
@@ -38,7 +39,7 @@ import {
   sectorLabel,
   STATUS_META,
 } from "./format";
-import { NoteForm, PaymentForm } from "./forms";
+import { NoteForm, PaymentForm, SettingsForm } from "./forms";
 import { AreaChart, Btn, DataTable, Donut, KpiCard, Modal, Panel, Pill, type Column, type FilterDef } from "./kit";
 
 export type OpenClient = (orgId: string) => void;
@@ -65,9 +66,22 @@ function ClientCell({ c }: { c: CrmClient }) {
 }
 
 function StatusCell({ c }: { c: CrmClient }) {
-  if (!c.subscription) return <Pill tone="slate">Sans abonnement</Pill>;
+  const access =
+    c.access?.level === "suspended" ? (
+      <Pill tone="red">Suspendu</Pill>
+    ) : c.access?.level === "read_only" ? (
+      <Pill tone="amber">Lecture seule</Pill>
+    ) : null;
+  if (!c.subscription) return access ?? <Pill tone="slate">Sans abonnement</Pill>;
   const m = STATUS_META[c.subscription.effectiveStatus];
-  return <Pill tone={m.tone}>{m.label}</Pill>;
+  // A suspended org already shows "Suspendu": don't repeat it.
+  if (access && c.subscription.effectiveStatus === "suspended") return access;
+  return (
+    <span className="flex flex-wrap gap-1">
+      <Pill tone={m.tone}>{m.label}</Pill>
+      {access}
+    </span>
+  );
 }
 
 function clientColumns(open: OpenClient, compact = false): Column<CrmClient>[] {
@@ -87,7 +101,7 @@ function clientColumns(open: OpenClient, compact = false): Column<CrmClient>[] {
     },
     { key: "phone", header: "Téléphone", cell: () => null, csv: (c) => c.owner?.phone ?? "", className: "hidden" },
     { key: "email", header: "Email", cell: () => null, csv: (c) => c.owner?.email ?? "", className: "hidden" },
-    { key: "plan", header: "Plan", cell: (c) => <span className="font-medium text-slate-700">{c.subscription?.planLabel ?? "—"}</span>, csv: (c) => c.subscription?.planLabel ?? "", hideBelow: compact ? "2xl" : "sm" },
+    { key: "plan", header: "Plan", cell: (c) => <span className="font-medium text-slate-700">{c.subscription?.planLabel ?? "—"}</span>, csv: (c) => c.subscription?.planLabel ?? "", hideBelow: "sm" },
     { key: "status", header: "Statut", cell: (c) => <StatusCell c={c} />, csv: (c) => (c.subscription ? STATUS_META[c.subscription.effectiveStatus].label : "") },
     {
       key: "activity",
@@ -101,19 +115,24 @@ function clientColumns(open: OpenClient, compact = false): Column<CrmClient>[] {
         </div>
       ),
       csv: (c) => c.activity.lastSaleAt?.slice(0, 10) ?? "",
-      hideBelow: "lg",
+      // Dashboard card is narrow (2/3 of the width): keep the actions visible.
+      hideBelow: compact ? "2xl" : "lg",
       className: "whitespace-nowrap",
     },
   ];
-  if (!compact) {
+  if (compact) {
+    // Dashboard: the essentials only (plan is in the donut, date in "Clients").
+    const drop = new Set(["plan"]);
+    cols.splice(0, cols.length, ...cols.filter((c) => !drop.has(c.key)));
+  } else {
     cols.push(
       { key: "sales", header: "Ventes 30 j", cell: (c) => <span className="font-semibold tabular-nums">{num(c.activity.sales30)}</span>, csv: (c) => c.activity.sales30, hideBelow: "xl", className: "whitespace-nowrap" },
       { key: "usd", header: "CA USD 30 j", cell: (c) => <span className="tabular-nums">{money(c.activity.usd30, "USD")}</span>, csv: (c) => (c.activity.usd30 / 100).toFixed(2), hideBelow: "2xl", className: "whitespace-nowrap" },
       { key: "end", header: "Échéance", cell: (c) => <span className="text-slate-700">{date(c.subscription?.periodEnd)}</span>, csv: (c) => c.subscription?.periodEnd.slice(0, 10) ?? "", hideBelow: "2xl", className: "whitespace-nowrap" },
+      { key: "created", header: "Inscrit le", cell: (c) => <span className="text-slate-700">{date(c.createdAt)}</span>, csv: (c) => c.createdAt.slice(0, 10), hideBelow: "md", className: "whitespace-nowrap" },
     );
   }
   cols.push(
-    { key: "created", header: "Inscrit le", cell: (c) => <span className="text-slate-700">{date(c.createdAt)}</span>, csv: (c) => c.createdAt.slice(0, 10), hideBelow: compact ? "2xl" : "md" },
     {
       key: "actions",
       header: "Actions",
@@ -157,6 +176,20 @@ const clientFilters: FilterDef<CrmClient>[] = [
     match: (c, v) => c.subscription?.plan === v,
   },
   {
+    key: "access",
+    label: "Accès",
+    options: [
+      { value: "active", label: "Accès normal" },
+      { value: "read_only", label: "Lecture seule" },
+      { value: "suspended", label: "Suspendu" },
+      { value: "grace", label: "En délai de grâce" },
+    ],
+    match: (c, v) =>
+      v === "grace"
+        ? c.access?.level === "active" && c.access.daysToLock !== null && c.access.daysToLock >= 0 && (c.subscription?.daysLeft ?? 0) < 0
+        : c.access?.level === v,
+  },
+  {
     key: "health",
     label: "Santé",
     options: Object.entries(HEALTH_META).map(([v, m]) => ({ value: v, label: m.label })),
@@ -167,6 +200,19 @@ const clientFilters: FilterDef<CrmClient>[] = [
 /* ------------------------------------------------------------------ *
  * Dashboard
  * ------------------------------------------------------------------ */
+
+/** Client sales volume: the currency that actually carries volume is shown big. */
+function volumeCard(usd: number, cdf: number, days: number) {
+  const base = { icon: CircleDollarSign, label: "Volume de vos clients", tone: "text-amber-600 bg-amber-50" };
+  if (usd === 0 && cdf > 0) return { ...base, value: money(cdf, "CDF"), sub: `en francs · sur ${days} jours` };
+  if (usd > 0 && cdf > 0) return { ...base, value: money(usd, "USD"), sub: `+ ${money(cdf, "CDF")} · ${days} j` };
+  return { ...base, value: money(usd, "USD"), sub: `sur ${days} jours` };
+}
+
+/** Short axis label: 1 200 → "1,2 k". */
+function axisNum(n: number): string {
+  return new Intl.NumberFormat("fr-FR", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+}
 
 function dayLabels(n: number): string[] {
   const out: string[] = [];
@@ -196,7 +242,7 @@ export function DashboardView({ data, open, goto }: { data: CrmOverview; open: O
   return (
     <div className="space-y-5">
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard icon={Building2} tone="blue" label="Clients" value={num(kpis.clients.value)} changePct={kpis.clients.changePct} series={kpis.clients.series} hint="nouvelles inscriptions" />
+        <KpiCard icon={Building2} tone="blue" label="Clients" value={num(kpis.clients.value)} changePct={kpis.clients.changePct} series={kpis.clients.series} delta={kpis.clients.newCount ?? 0} hint={`inscrit${(kpis.clients.newCount ?? 0) > 1 ? "s" : ""} sur ${data.periodDays} j`} />
         <KpiCard icon={UserCheck} tone="green" label="Clients actifs" value={num(kpis.activeClients.value)} changePct={kpis.activeClients.changePct} series={kpis.activeClients.series} hint="avec ≥ 1 vente" />
         <KpiCard icon={ShoppingCart} tone="amber" label="Ventes traitées" value={num(kpis.sales.value)} changePct={kpis.sales.changePct} series={kpis.sales.series} />
         <KpiCard icon={Wallet} tone="violet" label="Encaissé" value={moneyCompact(kpis.collected.value)} changePct={kpis.collected.changePct} series={kpis.collected.series} />
@@ -207,7 +253,7 @@ export function DashboardView({ data, open, goto }: { data: CrmOverview; open: O
           { icon: TrendingUp, label: "Revenu mensuel (MRR)", value: money(revenue.mrrUsd, "USD"), sub: `${revenue.payingClients} client${revenue.payingClients > 1 ? "s" : ""} payant${revenue.payingClients > 1 ? "s" : ""}`, tone: "text-emerald-600 bg-emerald-50" },
           { icon: Gauge, label: "Potentiel des essais", value: money(revenue.trialPipelineUsd, "USD"), sub: "par mois si tous convertis", tone: "text-blue-600 bg-blue-50" },
           { icon: AlertTriangle, label: "À encaisser", value: money(revenue.overdueUsd, "USD"), sub: "échéances dépassées", tone: "text-red-600 bg-red-50" },
-          { icon: CircleDollarSign, label: "Volume de vos clients", value: money(kpis.sales.usd, "USD"), sub: kpis.sales.cdf ? `+ ${money(kpis.sales.cdf, "CDF")}` : `sur ${data.periodDays} jours`, tone: "text-amber-600 bg-amber-50" },
+          volumeCard(kpis.sales.usd, kpis.sales.cdf, data.periodDays),
         ].map((r) => (
           <div key={r.label} className="flex items-center gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5">
             <span className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${r.tone}`}>
@@ -221,6 +267,19 @@ export function DashboardView({ data, open, goto }: { data: CrmOverview; open: O
           </div>
         ))}
       </div>
+
+      {data.accessCounts && data.accessCounts.readOnly + data.accessCounts.suspended + data.accessCounts.grace > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <ShieldCheck className="size-5 shrink-0 text-amber-600" aria-hidden />
+          <span className="font-semibold">Accès restreints :</span>
+          {data.accessCounts.grace > 0 && <Pill tone="amber">{data.accessCounts.grace} en délai de grâce</Pill>}
+          {data.accessCounts.readOnly > 0 && <Pill tone="amber">{data.accessCounts.readOnly} en lecture seule</Pill>}
+          {data.accessCounts.suspended > 0 && <Pill tone="red">{data.accessCounts.suspended} suspendu{data.accessCounts.suspended > 1 ? "s" : ""}</Pill>}
+          <button type="button" onClick={() => goto("clients")} className="ml-auto text-xs font-semibold text-amber-800 underline">
+            Voir les clients
+          </button>
+        </div>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Panel
@@ -251,7 +310,7 @@ export function DashboardView({ data, open, goto }: { data: CrmOverview; open: O
           {!data.capabilities.activity && metric !== "collected" ? (
             <p className="py-16 text-center text-sm text-slate-500">Activité des ventes indisponible pour le moment.</p>
           ) : (
-            <AreaChart values={chart.values} labels={labels} tone={chart.tone} format={chart.fmt} />
+            <AreaChart values={chart.values} labels={labels} tone={chart.tone} format={chart.fmt} axisFormat={metric === "collected" ? (n) => `${axisNum(n / 100)} $` : axisNum} />
           )}
         </Panel>
         <Panel title="Statuts des abonnements" icon={Layers}>
@@ -483,11 +542,25 @@ export function PaymentsView({ data, refresh }: { data: CrmOverview; refresh: ()
   const cols: Column<PaymentRow>[] = [
     { key: "date", header: "Date", cell: (p) => <span className="font-medium text-slate-800">{date(p.paidAt)}</span>, csv: (p) => p.paidAt.slice(0, 10) },
     { key: "client", header: "Client", cell: (p) => <span className="font-semibold text-slate-900">{p.orgName}</span>, csv: (p) => p.orgName },
-    { key: "amount", header: "Montant", cell: (p) => <span className="font-bold text-emerald-700 tabular-nums">{money(p.amountMinor, p.currency)}</span>, csv: (p) => (p.currency === "USD" ? (p.amountMinor / 100).toFixed(2) : p.amountMinor) },
+    {
+      key: "amount",
+      header: "Montant",
+      cell: (p) => (
+        <span className={`font-bold tabular-nums whitespace-nowrap ${p.reversalOf ? "text-red-600" : p.reversed ? "text-slate-400 line-through" : "text-emerald-700"}`}>
+          {money(p.amountMinor, p.currency)}
+        </span>
+      ), csv: (p) => (p.currency === "USD" ? (p.amountMinor / 100).toFixed(2) : p.amountMinor) },
     { key: "currency", header: "Devise", cell: () => null, csv: (p) => p.currency, className: "hidden" },
     { key: "method", header: "Moyen", cell: (p) => <Pill tone="slate">{p.methodLabel}</Pill>, csv: (p) => p.methodLabel },
     { key: "ref", header: "Référence", cell: (p) => <span className="font-mono text-xs text-slate-600">{p.reference ?? "—"}</span>, csv: (p) => p.reference ?? "", hideBelow: "md" },
-    { key: "months", header: "Durée", cell: (p) => `${p.months} mois`, csv: (p) => p.months, hideBelow: "sm" },
+    {
+      key: "months",
+      header: "Durée",
+      cell: (p) => (p.reversalOf ? <Pill tone="red">Annulation</Pill> : p.reversed ? <Pill tone="slate">Annulé</Pill> : `${p.months} mois`),
+      csv: (p) => (p.reversalOf ? "annulation" : p.reversed ? "annulé" : p.months),
+      hideBelow: "sm",
+      className: "whitespace-nowrap",
+    },
     { key: "note", header: "Note", cell: (p) => <span className="text-slate-500">{p.note ?? ""}</span>, csv: (p) => p.note ?? "", hideBelow: "lg" },
   ];
   return (
@@ -712,57 +785,63 @@ export function AuditView({ data }: { data: CrmOverview }) {
  * Plans & settings
  * ------------------------------------------------------------------ */
 
-export function PlansView({ data }: { data: CrmOverview }) {
+export function PlansView({ data, refresh }: { data: CrmOverview; refresh: () => void }) {
+  const st = data.settings;
   return (
     <div className="space-y-5">
       <div className="grid gap-4 md:grid-cols-3">
         {data.plansCatalog.map((p) => (
-          <div key={p.code} className={`rounded-2xl border bg-white p-5 ${p.code === "pro" ? "border-blue-300 ring-2 ring-blue-100" : "border-slate-200"}`}>
+          <div key={p.code} className={`rounded-2xl border bg-white p-5 ${p.code === st.trialPlan ? "border-blue-300 ring-2 ring-blue-100" : "border-slate-200"}`}>
             <p className="text-sm font-bold text-slate-500 uppercase">{p.label}</p>
             <p className="mt-2 text-3xl font-extrabold text-slate-900">
               {money(p.amountMinor, "USD")}
               <span className="text-sm font-semibold text-slate-400"> / mois</span>
             </p>
-            <p className="mt-2 text-sm text-slate-600">Jusqu’à {p.seats} poste{p.seats > 1 ? "s" : ""}</p>
+            <p className="mt-2 text-sm text-slate-600">Jusqu’à {p.seats} utilisateur{p.seats > 1 ? "s" : ""}</p>
             <p className="mt-4 text-sm font-semibold text-slate-800">
               {data.plans[p.code] ?? 0} client{(data.plans[p.code] ?? 0) > 1 ? "s" : ""}
             </p>
-            {p.code === "pro" && <p className="mt-1 text-xs font-semibold text-blue-600">Plan offert pendant l’essai gratuit</p>}
+            {p.code === st.trialPlan && <p className="mt-1 text-xs font-semibold text-blue-600">Plan offert pendant l’essai ({st.trialDays} jours)</p>}
           </div>
         ))}
       </div>
-      <Panel title="Réglages" icon={Layers}>
-        <dl className="grid gap-4 text-sm sm:grid-cols-2">
-          <div>
-            <dt className="font-semibold text-slate-800">Durée de l’essai gratuit</dt>
-            <dd className="mt-1 text-slate-600">
-              <b>{data.trialDays} jours</b>, sur le plan Pro, à partir de l’inscription. Modifiable avec la variable Vercel{" "}
-              <code className="rounded bg-slate-100 px-1">PLATFORM_TRIAL_DAYS</code>.
-            </dd>
-          </div>
-          <div>
-            <dt className="font-semibold text-slate-800">Prix des plans</dt>
-            <dd className="mt-1 text-slate-600">
-              Définis dans <code className="rounded bg-slate-100 px-1">src/server/platform.ts</code> (PLATFORM_PLANS). Un prix
-              particulier peut être fixé par client depuis sa fiche.
-            </dd>
-          </div>
-          <div>
-            <dt className="font-semibold text-slate-800">Statuts d’abonnement</dt>
-            <dd className="mt-1 text-slate-600">
-              Informatifs pour l’instant : un client en essai expiré ou impayé peut encore utiliser l’application. Le blocage (lecture
-              seule) sera une étape séparée (point F5 de l’audit).
-            </dd>
-          </div>
-          <div>
-            <dt className="font-semibold text-slate-800">Encaissement</dt>
-            <dd className="mt-1 text-slate-600">
-              Manuel : enregistrez chaque paiement M-Pesa, Orange Money, Airtel Money ou en espèces. Le branchement d’un agrégateur Mobile
-              Money pourra l’automatiser.
-            </dd>
-          </div>
-        </dl>
-      </Panel>
+
+      <div className="grid gap-4 xl:grid-cols-3">
+        <Panel className="xl:col-span-2" title="Modifier les plans et réglages" icon={Settings2}>
+          {data.settingsAvailable ? (
+            <SettingsForm key={data.settingsUpdatedAt ?? "default"} settings={st} onDone={refresh} />
+          ) : (
+            <p className="rounded-xl bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800">
+              La modification des prix et réglages sera disponible après l’application de la migration 0021 sur la base de données. Les
+              valeurs affichées sont celles par défaut.
+            </p>
+          )}
+          {data.settingsUpdatedAt && <p className="mt-3 text-xs text-slate-400">Dernière modification : {dateTime(data.settingsUpdatedAt)}</p>}
+        </Panel>
+        <Panel title="Comment fonctionnent les restrictions" icon={ShieldCheck}>
+          <ol className="space-y-3 text-sm text-slate-600">
+            <li>
+              <b className="text-slate-800">1. Rappel</b> — {st.reminderDays} jour{st.reminderDays > 1 ? "s" : ""} avant l’échéance, le client voit un
+              bandeau « pensez à renouveler ».
+            </li>
+            <li>
+              <b className="text-slate-800">2. Délai de grâce</b> — après l’échéance, il garde l’accès complet pendant {st.graceDays} jour
+              {st.graceDays > 1 ? "s" : ""}, avec un avertissement.
+            </li>
+            <li>
+              <b className="text-slate-800">3. Lecture seule automatique</b> — ensuite, il peut consulter et exporter, mais plus vendre ni
+              modifier.
+            </li>
+            <li>
+              <b className="text-slate-800">4. Paiement</b> — dès que vous enregistrez son paiement, tout est débloqué immédiatement.
+            </li>
+            <li>
+              <b className="text-slate-800">Suspension</b> — uniquement manuelle, depuis la fiche du client (onglet « Accès & sanctions »).
+            </li>
+            <li className="text-xs text-slate-500">Le plan Gratuit n’est jamais bloqué automatiquement.</li>
+          </ol>
+        </Panel>
+      </div>
     </div>
   );
 }

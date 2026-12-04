@@ -34,7 +34,16 @@ export const organizations = pgTable(
     /** CDF has no sub-unit in practice; merchants round change to 50 or 100. */
     fxRoundingStepCdf: integer("fx_rounding_step_cdf").notNull().default(100),
     timezone: text("timezone").notNull().default("Africa/Kinshasa"),
+    /**
+     * Access state, maintained by the PLATFORM only (migration 0021 trigger
+     * refuses any change from a tenant connection):
+     * "active" | "read_only" | "suspended" — manual sanction by the SaaS admin.
+     */
     status: text("status").notNull().default("active"),
+    /** Automatic read-only from this instant (subscription end + grace). NULL = never. */
+    billingLockAt: timestamp("billing_lock_at", { withTimezone: true }),
+    /** Message from VANNY shown to the client (reason of a sanction…). */
+    accessNote: text("access_note"),
     /**
      * ADR-0015 — tenant theming: id of a tone from the STATIC catalog
      * (src/themes/themes.ts). NULL = neutral (current UI). No SQL CHECK on

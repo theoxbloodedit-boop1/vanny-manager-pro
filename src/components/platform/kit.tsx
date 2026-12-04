@@ -43,37 +43,71 @@ export function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
  * Charts (pure SVG, responsive via viewBox)
  * ------------------------------------------------------------------ */
 
-function pathFor(values: number[], w: number, h: number, pad = 2): { line: string; area: string } {
+/**
+ * SVG path through the points with a MONOTONE cubic interpolation (same
+ * family as d3.curveMonotoneX): smooth, but it never overshoots the data —
+ * no fake dips below zero, no exaggerated peaks.
+ */
+function pathFor(
+  values: number[],
+  w: number,
+  h: number,
+  pad = 2,
+  scaleMax?: number,
+): { line: string; area: string; flat: boolean } {
   const n = values.length;
-  if (n === 0) return { line: "", area: "" };
-  const max = Math.max(...values, 1);
+  if (n === 0) return { line: "", area: "", flat: true };
+  const max = Math.max(scaleMax ?? 0, ...values, 1);
   const min = Math.min(...values, 0);
+  const flat = values.every((v) => v === values[0]);
   const span = max - min || 1;
   const pts = values.map((v, i) => {
     const x = n === 1 ? w / 2 : (i / (n - 1)) * w;
-    const y = h - pad - ((v - min) / span) * (h - pad * 2);
+    // A constant series is drawn as a calm mid-height line, not a full block.
+    const y = flat && scaleMax === undefined && v !== 0 ? h / 2 : h - pad - ((v - min) / span) * (h - pad * 2);
     return [x, y] as const;
   });
-  // Smooth (Catmull-Rom → Bézier).
-  let line = `M${pts[0]![0].toFixed(1)},${pts[0]![1].toFixed(1)}`;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[i - 1] ?? pts[i]!;
-    const p1 = pts[i]!;
-    const p2 = pts[i + 1]!;
-    const p3 = pts[i + 2] ?? p2;
-    const c1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const c1y = p1[1] + (p2[1] - p0[1]) / 6;
-    const c2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const c2y = p2[1] - (p3[1] - p1[1]) / 6;
-    line += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  const f = (v: number) => v.toFixed(1);
+  if (n === 1) {
+    const line = `M0,${f(pts[0]![1])} L${w},${f(pts[0]![1])}`;
+    return { line, area: `${line} L${w},${h} L0,${h} Z`, flat: true };
+  }
+  // Secant slopes, then monotone tangents.
+  const sec: number[] = [];
+  for (let i = 0; i < n - 1; i++) sec.push((pts[i + 1]![1] - pts[i]![1]) / (pts[i + 1]![0] - pts[i]![0]));
+  const tan: number[] = pts.map((_, i) => {
+    if (i === 0) return sec[0]!;
+    if (i === n - 1) return sec[n - 2]!;
+    const s0 = sec[i - 1]!;
+    const s1 = sec[i]!;
+    if (s0 * s1 <= 0) return 0;
+    const h0 = pts[i]![0] - pts[i - 1]![0];
+    const h1 = pts[i + 1]![0] - pts[i]![0];
+    const p = (s0 * h1 + s1 * h0) / (h0 + h1);
+    return Math.sign(s0) * Math.min(Math.abs(s0), Math.abs(s1), 0.5 * Math.abs(p)) * 2;
+  });
+  let line = `M${f(pts[0]![0])},${f(pts[0]![1])}`;
+  for (let i = 0; i < n - 1; i++) {
+    const [x0, y0] = pts[i]!;
+    const [x1, y1] = pts[i + 1]!;
+    const dx = (x1 - x0) / 3;
+    line += ` C${f(x0 + dx)},${f(y0 + tan[i]! * dx)} ${f(x1 - dx)},${f(y1 - tan[i + 1]! * dx)} ${f(x1)},${f(y1)}`;
   }
   const area = `${line} L${w},${h} L0,${h} Z`;
-  return { line, area };
+  return { line, area, flat };
+}
+
+/** Round a maximum up to a readable axis value (1, 2, 5 × 10ⁿ). */
+export function niceMax(v: number): number {
+  if (v <= 0) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const m = v / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
 
 export function Sparkline({ values, tone, className = "h-10 w-24" }: { values: number[]; tone: Tone; className?: string }) {
   const id = useId().replace(/:/g, "");
-  const { line, area } = pathFor(values, 100, 32);
+  const { line, area, flat } = pathFor(values, 100, 32);
   const color = TONES[tone].stroke;
   return (
     <svg viewBox="0 0 100 32" preserveAspectRatio="none" className={className} aria-hidden>
@@ -83,7 +117,7 @@ export function Sparkline({ values, tone, className = "h-10 w-24" }: { values: n
           <stop offset="100%" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
-      <path d={area} fill={`url(#sg${id})`} />
+      {!flat && <path d={area} fill={`url(#sg${id})`} />}
       <path d={line} fill="none" stroke={color} strokeWidth="1.8" vectorEffect="non-scaling-stroke" strokeLinecap="round" />
     </svg>
   );
@@ -95,28 +129,45 @@ export function AreaChart({
   labels,
   tone = "blue",
   format = (n: number) => String(n),
+  axisFormat,
   height = 220,
 }: {
   values: number[];
   labels: string[];
   tone?: Tone;
   format?: (n: number) => string;
+  /** Short label for the vertical scale (defaults to `format`). */
+  axisFormat?: (n: number) => string;
   height?: number;
 }) {
   const id = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
   const W = 600;
   const H = 200;
-  const { line, area } = pathFor(values, W, H, 8);
-  const max = Math.max(...values, 1);
+  // Readable vertical scale (0 … nice max) shared by the curve and the axis.
+  // Whole counts never get a "0,5" tick: minimum scale of 2.
+  const max = niceMax(Math.max(...values, values.every(Number.isInteger) ? 2 : 0));
+  const { line, area } = pathFor(values, W, H, 8, max);
+  const ticks = [0, 0.5, 1].map((f) => max * f);
   const color = TONES[tone].stroke;
   const n = values.length;
   const xAt = (i: number) => (n === 1 ? W / 2 : (i / (n - 1)) * W);
   const yAt = (v: number) => H - 8 - (v / max) * (H - 16);
   const tickEvery = Math.max(1, Math.ceil(n / 6));
   return (
-    <div className="relative" style={{ height }}>
-      <div className="absolute inset-x-0 top-0 bottom-6">
+    <div className="relative pl-9" style={{ height }}>
+      <div className="pointer-events-none absolute top-0 bottom-6 left-0 w-8">
+        {ticks.map((t) => (
+          <span
+            key={t}
+            className="absolute right-1 -translate-y-1/2 text-[0.65rem] font-medium text-slate-400 tabular-nums"
+            style={{ top: `${(yAt(t) / H) * 100}%` }}
+          >
+            {(axisFormat ?? format)(t)}
+          </span>
+        ))}
+      </div>
+      <div className="absolute top-0 right-0 bottom-6 left-9">
         <svg
           viewBox={`0 0 ${W} ${H}`}
           preserveAspectRatio="none"
@@ -136,7 +187,7 @@ export function AreaChart({
               <stop offset="100%" stopColor={color} stopOpacity="0" />
             </linearGradient>
           </defs>
-          {[0.25, 0.5, 0.75, 1].map((f) => (
+          {[0, 0.5, 1].map((f) => (
             <line key={f} x1="0" x2={W} y1={H - 8 - f * (H - 16)} y2={H - 8 - f * (H - 16)} stroke="#e8edf5" strokeDasharray="4 4" vectorEffect="non-scaling-stroke" />
           ))}
           <path d={area} fill={`url(#ag${id})`} />
@@ -160,7 +211,7 @@ export function AreaChart({
           </>
         )}
       </div>
-      <div className="absolute inset-x-0 bottom-0 flex h-5 justify-between text-[0.65rem] font-medium text-slate-400">
+      <div className="absolute right-0 bottom-0 left-9 flex h-5 justify-between text-[0.65rem] font-medium text-slate-400">
         {labels.map((l, i) =>
           i % tickEvery === 0 || i === n - 1 ? (
             <span key={i} className="w-0 whitespace-nowrap" style={{ marginLeft: i === 0 ? 0 : undefined }}>
@@ -274,6 +325,7 @@ export function KpiCard({
   series,
   hint,
   invert = false,
+  delta,
 }: {
   icon: LucideIcon;
   tone: Tone;
@@ -283,6 +335,8 @@ export function KpiCard({
   series: number[];
   hint?: string;
   invert?: boolean;
+  /** Replaces the % change with a neutral/positive count, e.g. "+2". */
+  delta?: number;
 }) {
   const up = (changePct ?? 0) > 0;
   const flat = changePct === null || changePct === 0;
@@ -301,6 +355,11 @@ export function KpiCard({
       </div>
       <div className="mt-3 flex items-end justify-between gap-2">
         <p className="text-xs font-medium text-slate-500">
+          {delta !== undefined ? (
+            <span className={`mr-1 inline-flex items-center font-bold ${delta > 0 ? "text-emerald-600" : "text-slate-400"}`}>
+              {delta > 0 ? `+${delta.toLocaleString("fr-FR")}` : "0"}
+            </span>
+          ) : (
           <span
             className={`mr-1 inline-flex items-center font-bold ${
               flat ? "text-slate-400" : good ? "text-emerald-600" : "text-red-600"
@@ -309,6 +368,7 @@ export function KpiCard({
             <TrendIcon className="size-3.5" aria-hidden />
             {changePct === null ? "—" : `${Math.abs(changePct).toLocaleString("fr-FR")}%`}
           </span>
+          )}
           {hint ?? "vs période préc."}
         </p>
         <Sparkline values={series} tone={tone} />

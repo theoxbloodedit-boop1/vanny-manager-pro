@@ -36,42 +36,12 @@ import { members, users } from "../db/schema/auth";
 import { products } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
+import { syncBillingLocks } from "./access";
+import { readCrmSettings } from "./platform-settings";
 
-/* ------------------------------------------------------------------ *
- * Static plan catalog (the source of truth for plan codes + pricing)
- * ------------------------------------------------------------------ */
-
-export interface PlanDef {
-  code: "free" | "pro" | "enterprise";
-  label: string;
-  /** Default price in minor units (billing currency). */
-  amountMinor: number;
-  /** Default seat count for the plan. */
-  seats: number;
-  /** Whether the plan is billable (free = no charge). */
-  billable: boolean;
-}
-
-/**
- * PLATFORM_PLANS — a STATIC catalog, validated app-side and fail-closed.
- * An unknown plan code is rejected with 400, never a 500. Prices are in
- * minor units of the org's billing currency (USD by default).
- */
-export const PLATFORM_PLANS: Record<string, PlanDef> = {
-  free: { code: "free", label: "Gratuit", amountMinor: 0, seats: 1, billable: false },
-  pro: { code: "pro", label: "Pro", amountMinor: 2500, seats: 5, billable: true },
-  enterprise: {
-    code: "enterprise",
-    label: "Entreprise",
-    amountMinor: 10000,
-    seats: 20,
-    billable: true,
-  },
-};
-
-export function getPlanDef(code: string): PlanDef | undefined {
-  return PLATFORM_PLANS[code];
-}
+/* Plan catalog: moved to ./plans (shared without import cycles). */
+export { PLATFORM_PLANS, getPlanDef, type PlanDef } from "./plans";
+import { getPlanDef } from "./plans";
 
 /* ------------------------------------------------------------------ *
  * SaaS platform-administrator gate — separate from the Operator allowlist.
@@ -607,6 +577,9 @@ export async function updateSubscription(
       action,
     };
   });
+
+  // Status / period may have changed: re-sync the automatic read-only.
+  await syncBillingLocks(db, (await readCrmSettings(db)).settings.graceDays, orgId);
 
   // Same action as the one written to the ledger (was guessed before).
   return {

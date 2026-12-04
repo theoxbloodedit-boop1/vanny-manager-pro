@@ -21,6 +21,7 @@ import {
   ChartLine,
 } from "lucide-react";
 import { signOut } from "@/lib/auth-client";
+import { OrgAccessBanner, OrgSuspendedScreen, type ClientAccess } from "@/components/org-access-notice";
 import {
   buildInviteAppUrl,
   buildInviteMessage,
@@ -122,6 +123,7 @@ interface Me {
     brandName: string | null;
     isActive: boolean;
   }>;
+  access?: ClientAccess | null;
 }
 interface Member {
   id: string;
@@ -339,6 +341,15 @@ export default function AdminPage() {
     );
   }
   if (!me.data.authenticated || !me.data.organization) return null;
+  if (me.data.access?.level === "suspended") {
+    return (
+      <OrgSuspendedScreen
+        access={me.data.access}
+        orgName={me.data.organization.name}
+        onSignOut={() => signOut().then(() => router.replace("/auth"))}
+      />
+    );
+  }
 
   const org = me.data.organization;
   // Gate UI on the server's effective permission set (not role names) so a
@@ -396,6 +407,7 @@ export default function AdminPage() {
         <AdminMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
 
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
+          <OrgAccessBanner access={me.data.access} />
           {/* ADR-0022: multi-activité — switch the active business in one tap. */}
           <OrgSelector
             orgs={me.data.organizations ?? []}
