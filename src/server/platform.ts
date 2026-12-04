@@ -112,7 +112,7 @@ export async function requirePlatformAdmin(
  * serious error and SHOULD surface (fail-closed: if we cannot record the read,
  * we must not serve it).
  */
-async function auditAccess(
+export async function auditAccess(
   operatorId: string,
   action: "org_list" | "org_detail",
   orgId: string | null,
@@ -444,8 +444,9 @@ const updateSubscriptionBody = z
     (b) =>
       (b.plan ? 1 : 0) +
       (b.status ? 1 : 0) +
-      (b.seats ? 1 : 0) +
-      (b.amountMinor ? 1 : 0) >=
+      (b.seats !== undefined ? 1 : 0) +
+      // 0 is a valid price (free plan): test presence, not truthiness.
+      (b.amountMinor !== undefined ? 1 : 0) >=
       1,
     { message: "Au moins un champ de modification est requis." },
   );
@@ -531,9 +532,15 @@ export async function updateSubscription(
     else if (body.plan && body.plan !== prev.plan) action = "plan_changed";
     else if (body.status && body.status !== prev.status) action = "status_changed";
     else if (body.seats && body.seats !== prev.seats) action = "seats_changed";
-    else if (body.amountMinor && body.amountMinor !== prev.amountMinor)
+    else if (body.amountMinor !== undefined && body.amountMinor !== prev.amountMinor)
       action = "amount_changed";
     else action = "plan_changed";
+
+    // One id for the subscription AND its ledger row. Previously the ledger
+    // got a fresh random id on creation, which violated the
+    // billing_events.subscription_id foreign key: creating a subscription
+    // from the console always failed (500) for an org that had none.
+    const subscriptionId = prev?.id ?? uuidv7();
 
     if (prev) {
       await tx
@@ -550,7 +557,7 @@ export async function updateSubscription(
         .where(eq(subscriptions.id, prev.id));
     } else {
       await tx.insert(subscriptions).values({
-        id: uuidv7(),
+        id: subscriptionId,
         orgId,
         plan: newPlan,
         status: newStatus,
@@ -568,7 +575,7 @@ export async function updateSubscription(
     // Append-only billing audit (same transaction).
     await tx.insert(billingEvents).values({
       id: uuidv7(),
-      subscriptionId: prev?.id ?? uuidv7(),
+      subscriptionId,
       orgId,
       action: action as
         | "created"
@@ -589,18 +596,22 @@ export async function updateSubscription(
     });
 
     return {
-      plan: newPlan,
-      status: newStatus,
-      interval: newInterval,
-      seats: newSeats,
-      amountMinor: newAmount,
-      currency: newCurrency,
+      sub: {
+        plan: newPlan,
+        status: newStatus,
+        interval: newInterval,
+        seats: newSeats,
+        amountMinor: newAmount,
+        currency: newCurrency,
+      },
+      action,
     };
   });
 
+  // Same action as the one written to the ledger (was guessed before).
   return {
-    subscription: { orgId, ...result },
-    action: body.plan ? "plan_changed" : "status_changed",
+    subscription: { orgId, ...result.sub },
+    action: result.action,
   };
 }
 
