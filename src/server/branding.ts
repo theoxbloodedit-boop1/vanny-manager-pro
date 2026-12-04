@@ -9,9 +9,10 @@
  *
  * All three are validated app-side and fail-closed:
  *   - brandColor must be a valid #RRGGBB (or null).
- *   - logoUrl must be a data: URL of an image, under a size cap, and the
- *     decoded bytes must pass a magic-byte image sniff (no arbitrary file
- *     upload). Rejected with 400 otherwise.
+ *   - logoUrl must be a data: URL of a RASTER image (PNG/JPEG/WebP — no SVG,
+ *     audit F2), under a size cap, whose declared MIME matches the type
+ *     detected from the bytes (shared pipeline in ./images). Rejected with
+ *     400 otherwise.
  *
  * Authorization: `org.settings.manage` via `authorize()` (owner). The UPDATE
  * runs inside `withTenantDb`, so RLS scopes it to the caller's own org — a
@@ -24,9 +25,7 @@ import { organizations } from "../db/schema/org";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
-
-/** Max logo size: 1.5 MB (data URL). Keeps the DB row + render cheap. */
-const MAX_LOGO_BYTES = 1_500_000;
+import { validateImageDataUrl } from "./images";
 
 /** Hex color: #RGB or #RRGGBB. */
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
@@ -68,66 +67,14 @@ export async function getOrgBranding(headers: Headers): Promise<Branding> {
   };
 }
 
-/**
- * Validate a logo data URL: must be a data: URL, an image MIME, under the
- * size cap, and pass a magic-byte sniff. Returns the normalized data URL.
- */
+/** Logo validation: the shared raster-only, MIME-matched pipeline (audit F2). */
 function validateLogo(logoUrl: string | null | undefined): string | null {
-  if (logoUrl === null || logoUrl === undefined) return null;
-  const trimmed = logoUrl.trim();
-  if (!trimmed) return null;
-
-  const match = /^data:([^;,]+);base64,(.*)$/s.exec(trimmed);
-  if (!match) {
-    throw new ApiError(
-      400,
-      "INVALID_LOGO",
-      "Le logo doit être une image (data URL).",
-    );
-  }
-  const mime = match[1]!.toLowerCase();
-  const b64 = match[2]!;
-  if (!/^image\//.test(mime)) {
-    throw new ApiError(
-      400,
-      "INVALID_LOGO",
-      "Le logo doit être une image (jpg, png, webp, svg).",
-    );
-  }
-
-  // Size cap on the decoded bytes.
-  let bytes: Buffer;
-  try {
-    bytes = Buffer.from(b64, "base64");
-  } catch {
-    throw new ApiError(400, "INVALID_LOGO", "Logo mal formaté.");
-  }
-  if (bytes.length > MAX_LOGO_BYTES) {
-    throw new ApiError(
-      400,
-      "LOGO_TOO_LARGE",
-      `Logo trop lourd (max ${Math.round(MAX_LOGO_BYTES / 1000)} KB).`,
-    );
-  }
-  if (bytes.length === 0) {
-    throw new ApiError(400, "INVALID_LOGO", "Logo vide.");
-  }
-
-  // Magic-byte sniff: only accept common raster/vector image formats.
-  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
-  const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  const isWebp =
-    bytes.slice(0, 4).toString("ascii") === "RIFF" &&
-    bytes.slice(8, 12).toString("ascii") === "WEBP";
-  const isSvg = /^\s*<svg/i.test(bytes.toString("utf8").slice(0, 200));
-  if (!(isPng || isJpg || isWebp || isSvg)) {
-    throw new ApiError(
-      400,
-      "INVALID_LOGO",
-      "Format d'image non supporté (png, jpg, webp, svg).",
-    );
-  }
-  return `data:${mime};base64,${b64}`;
+  return validateImageDataUrl(logoUrl, {
+    invalidCode: "INVALID_LOGO",
+    tooLargeCode: "LOGO_TOO_LARGE",
+    label: "Le logo",
+    tooLargeText: "Logo trop lourd",
+  });
 }
 
 /**
@@ -156,16 +103,30 @@ export async function setOrgBranding(
     }
   }
 
-  // Validate logo (fail-closed).
-  const logo = validateLogo(body.logoUrl);
-
   const { userId, orgId } = await requireActiveOrg(headers);
   await withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "org.settings.manage" });
     const patch: Record<string, unknown> = {};
     if (body.brandName !== undefined) patch.brandName = body.brandName.trim();
-    if (body.logoUrl !== undefined) patch.logoUrl = logo;
+    if (body.logoUrl !== undefined) {
+      // The branding panel re-sends the CURRENT logo on every save. A logo
+      // stored before raster-only uploads (audit F2, possibly SVG) must not
+      // block saving the name/colour: an unchanged value is left as is —
+      // it was already accepted and is only ever rendered inside <img>.
+      // Any NEW logo goes through the full validation (fail-closed).
+      const [current] = await db
+        .select({ logoUrl: organizations.logoUrl })
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .limit(1);
+      const unchanged =
+        typeof body.logoUrl === "string" &&
+        current?.logoUrl != null &&
+        body.logoUrl === current.logoUrl;
+      if (!unchanged) patch.logoUrl = validateLogo(body.logoUrl);
+    }
     if (body.brandColor !== undefined) patch.brandColor = color;
+    if (Object.keys(patch).length === 0) return;
     await db
       .update(organizations)
       .set(patch)

@@ -417,10 +417,17 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
               <div className="flex items-center gap-3">
                 <input
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
+                    // Audit F2: raster only (SVG can carry scripts). The
+                    // server enforces it too; this just explains it early.
+                    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+                      setError("Format non accepté : utilisez une image PNG, JPG ou WebP.");
+                      e.target.value = "";
+                      return;
+                    }
                     if (file.size > 1_500_000) {
                       setError("Image trop lourde (max 1,5 MB).");
                       return;
@@ -451,7 +458,7 @@ export function CatalogPanel({ canEdit }: { canEdit: boolean }) {
                 ) : (
                   <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                     <ImagePlus className="size-3.5" />
-                    png, jpg, webp ou svg · 1,5 MB max
+                    png, jpg ou webp · 1,5 MB max
                   </span>
                 )}
               </div>
