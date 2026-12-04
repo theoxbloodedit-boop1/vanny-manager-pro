@@ -138,3 +138,65 @@ export type Subscription = typeof subscriptions.$inferSelect;
 export type NewSubscription = typeof subscriptions.$inferInsert;
 export type BillingEvent = typeof billingEvents.$inferSelect;
 export type PlatformAccessEntry = typeof platformAccessLog.$inferSelect;
+
+/* ------------------------------------------------------------------ *
+ * SaaS CRM (migration 0020)
+ * ------------------------------------------------------------------ */
+
+/**
+ * APPEND-ONLY ledger of payments RECEIVED by the platform from a client
+ * organization (Mobile Money, cash, bank…). Recorded manually by a platform
+ * admin until a payment provider is connected. Recording a payment renews the
+ * client's subscription (see recordPayment in src/server/platform-crm.ts).
+ * Corrections are new rows (negative amount), never mutations (DB trigger).
+ * `org_id` has no FK on purpose (same as billing_events): financial history
+ * outlives the organization row.
+ */
+export const platformPayments = pgTable(
+  "platform_payments",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull(),
+    subscriptionId: uuid("subscription_id"),
+    amountMinor: bigint("amount_minor", { mode: "number" }).notNull(),
+    currency: text("currency").notNull(),
+    method: text("method").notNull(),
+    reference: text("reference"),
+    months: integer("months").notNull().default(1),
+    paidAt: timestamp("paid_at", { withTimezone: true }).notNull(),
+    operatorId: text("operator_id").notNull(),
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("platform_payments_org_idx").on(t.orgId),
+    index("platform_payments_paid_idx").on(t.paidAt),
+  ],
+);
+
+/**
+ * CRM follow-up: notes, calls, WhatsApp exchanges, visits and tasks (a task
+ * has a `due_at`; it is closed by setting `done_at`). Platform-admin only.
+ */
+export const platformClientNotes = pgTable(
+  "platform_client_notes",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    operatorId: text("operator_id").notNull(),
+    kind: text("kind").notNull(),
+    body: text("body").notNull(),
+    dueAt: timestamp("due_at", { withTimezone: true }),
+    doneAt: timestamp("done_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("platform_client_notes_org_idx").on(t.orgId),
+    index("platform_client_notes_due_idx").on(t.dueAt),
+  ],
+);
+
+export type PlatformPayment = typeof platformPayments.$inferSelect;
+export type PlatformClientNote = typeof platformClientNotes.$inferSelect;

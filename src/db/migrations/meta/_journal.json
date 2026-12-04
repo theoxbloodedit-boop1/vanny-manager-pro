@@ -134,6 +134,13 @@
       "when": 1795724009000,
       "tag": "0019_force_tenant_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795724010000,
+      "tag": "0020_platform_crm",
+      "breakpoints": true
     }
   ]
 }

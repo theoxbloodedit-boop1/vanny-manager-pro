@@ -35,7 +35,8 @@ export type SuiteName =
   | "pos-reports"
   | "customer-access"
   | "images"
-  | "org-gate";
+  | "org-gate"
+  | "crm";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -50,6 +51,7 @@ const PORTS: Record<string, number> = {
   "customer-access": 55442,
   images: 55443,
   "org-gate": 55444,
+  crm: 55445,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -64,6 +66,7 @@ const DATA_DIRS: Record<string, string> = {
   "customer-access": "/tmp/vanny-pg-customer-access",
   images: "/tmp/vanny-pg-images",
   "org-gate": "/tmp/vanny-pg-org-gate",
+  crm: "/tmp/vanny-pg-crm",
 };
 
 export interface HarnessUrls {
@@ -168,6 +171,10 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
      TO auth_app`,
   );
   await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE subscriptions TO auth_app`);
+  // Migration 0020 (SaaS CRM). Mirrors what the migration's DO block grants
+  // in production (roles exist only after migrations here).
+  await admin.query(`GRANT SELECT, INSERT ON TABLE platform_payments TO auth_app`);
+  await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE platform_client_notes TO auth_app`);
   await admin.query(`GRANT SELECT ON TABLE products TO auth_app`);
 
   return admin;
