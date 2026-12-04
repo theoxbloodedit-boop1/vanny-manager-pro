@@ -80,8 +80,10 @@ export function BrandingPanel() {
       setError(`Logo trop lourd (max ${MAX_LOGO_MB} MB).`);
       return;
     }
-    if (!file.type.startsWith("image/")) {
-      setError("Le logo doit être une image.");
+    // Audit F2: raster only (SVG can carry scripts). Enforced server-side too.
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      setError("Le logo doit être une image PNG, JPG ou WebP.");
+      e.target.value = "";
       return;
     }
     const reader = new FileReader();
@@ -135,7 +137,7 @@ export function BrandingPanel() {
             <input
               ref={fileRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+              accept="image/png,image/jpeg,image/webp"
               onChange={onFile}
               className="hidden"
             />

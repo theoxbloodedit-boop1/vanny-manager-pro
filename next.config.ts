@@ -35,6 +35,22 @@ const securityHeaders = [
       { key: "X-Content-Type-Options", value: "nosniff" },
     ],
   },
+  /**
+   * Audit F2 — product photos are user-supplied bytes served from the app
+   * origin. The global CSP above would otherwise OVERWRITE the strict policy
+   * set by the route handler. Declared AFTER the global rule: for the same
+   * header key, Next.js applies the last matching rule. `default-src 'none';
+   * sandbox` = opaque origin, no script/network even if a legacy SVG is opened
+   * directly. Normal <img> rendering is unaffected.
+   */
+  {
+    source: "/api/products/:id/image",
+    headers: [
+      { key: "Content-Security-Policy", value: "default-src 'none'; sandbox" },
+      { key: "X-Content-Type-Options", value: "nosniff" },
+      { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ],
+  },
 ];
 
 const nextConfig: NextConfig = {

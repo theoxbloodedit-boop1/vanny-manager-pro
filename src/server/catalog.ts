@@ -25,7 +25,7 @@ import {
 import { uuidv7 } from "../lib/uuid";
 import { computeMargin } from "../lib/money";
 import { ApiError } from "./errors";
-import { validateImageDataUrl } from "./images";
+import { decodeStoredImage, validateImageDataUrl, type StoredImage } from "./images";
 import { activityLog } from "../db/schema/sections";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
@@ -354,7 +354,7 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
 export async function getProductImage(
   headers: Headers,
   productId: string,
-): Promise<{ mime: string; bytes: Buffer }> {
+): Promise<StoredImage> {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "products.view" });
@@ -367,16 +367,13 @@ export async function getProductImage(
     if (!imageUrl) {
       throw new ApiError(404, "NOT_FOUND", "Ce produit n’a pas de photo.");
     }
-    const match = /^data:([^;,]+);base64,(.*)$/s.exec(imageUrl);
-    if (!match) {
+    // Audit F2: the served Content-Type comes from the BYTES, never from the
+    // label stored in the data URL. Unrecognisable content is not echoed back.
+    const image = decodeStoredImage(imageUrl);
+    if (!image) {
       throw new ApiError(400, "INVALID_IMAGE", "Image mal formatée.");
     }
-    const mime = match[1]!.toLowerCase();
-    const bytes = Buffer.from(match[2]!, "base64");
-    if (bytes.length === 0) {
-      throw new ApiError(400, "INVALID_IMAGE", "Image vide.");
-    }
-    return { mime, bytes };
+    return image;
   });
 }
 

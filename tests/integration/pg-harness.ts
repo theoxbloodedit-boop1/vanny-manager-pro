@@ -33,7 +33,8 @@ export type SuiteName =
   | "reconnect"
   | "vault"
   | "pos-reports"
-  | "customer-access";
+  | "customer-access"
+  | "images";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -46,6 +47,7 @@ const PORTS: Record<string, number> = {
   vault: 55440,
   "pos-reports": 55441,
   "customer-access": 55442,
+  images: 55443,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -58,6 +60,7 @@ const DATA_DIRS: Record<string, string> = {
   vault: "/tmp/vanny-pg-vault",
   "pos-reports": "/tmp/vanny-pg-pos-reports",
   "customer-access": "/tmp/vanny-pg-customer-access",
+  images: "/tmp/vanny-pg-images",
 };
 
 export interface HarnessUrls {
@@ -102,6 +105,12 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
   await pg.createDatabase("vanny_integ");
 
   const admin = new Pool({ connectionString: adminUrl, max: 4 });
+  // Server shutdown in stopPostgres() sends FATAL 57P01 ("terminating
+  // connection due to administrator command") to clients that are still
+  // closing. Without a listener, pg re-emits it as an unhandled 'error' and
+  // Vitest fails the whole run although every test passed (flaky CI on main).
+  // Some suites added this per-file; doing it here covers all of them.
+  admin.on("error", () => {});
 
   // 1. Apply the real generated migrations, as the schema owner.
   const files = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();

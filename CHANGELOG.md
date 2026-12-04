@@ -4,6 +4,29 @@ All notable changes to VANNY MANAGER PRO are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 the phase system in `docs/ROADMAP.md`.
 
+## [Security] — Audit F2: stored XSS via SVG images (2026-12-04)
+
+### Security
+- **Product photos and logos: raster only (PNG, JPEG, WebP).** New SVG uploads
+  are refused (`INVALID_IMAGE` / `INVALID_LOGO`), including SVG bytes smuggled
+  under a raster MIME label.
+- **Declared MIME must match the detected bytes**; the stored and served
+  `Content-Type` is always the detected one (`src/server/images.ts`).
+- **`GET /api/products/[id]/image`** now answers with
+  `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`,
+  `Cross-Origin-Resource-Policy: same-origin` and `Content-Disposition: inline`.
+  A dedicated rule in `next.config.ts` keeps the global CSP from overwriting it.
+
+### Compatibility
+- Images stored before this change (including SVG) keep rendering in `<img>`
+  and are served sandboxed. An organization with a legacy SVG logo can still
+  save its name and colour: an unchanged logo re-sent by the branding panel is
+  not re-validated. Replacing it requires PNG, JPEG or WebP.
+
+### Tests
+- `tests/unit/images.test.ts` (16) and `tests/integration/image-xss.test.ts`
+  (10, real PostgreSQL, suite `images`).
+
 ## [Unreleased] — Phase 1b: identity, onboarding, RBAC (branch `phase-1b/auth-rbac`)
 
 ### Added
