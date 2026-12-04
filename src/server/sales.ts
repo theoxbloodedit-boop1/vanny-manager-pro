@@ -1,17 +1,20 @@
-import { eq, and, gte, sql, desc, type SQL } from "drizzle-orm";
+import { eq, and, gte, sql, desc, inArray, type SQL } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { members, users } from "../db/schema/auth";
 import { cashSessions } from "../db/schema/cash";
-import { branches } from "../db/schema/org";
-import { products, productVariants, stockMovements } from "../db/schema/catalog";
+import { branches, branchAccess, organizations } from "../db/schema/org";
+import { calendarPeriodStart } from "../lib/calendar";
+import { products, productPrices, productVariants, stockMovements } from "../db/schema/catalog";
 import { customers, sales, salesItems, promotions } from "../db/schema/sales";
+import { receivablePayments } from "../db/schema/receivables";
 import { activityLog } from "../db/schema/sections";
 import { calculatePromotionDiscount } from "./promotions";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
+import { parseRoleList } from "./rbac/permissions";
 import { currentQty, lockProduct } from "./inventory";
 
 /**
@@ -67,12 +70,67 @@ const customerBody = z.object({
   note: z.string().max(500).optional(),
 });
 
-/** List the active org's customers (with their credit balance). */
+/** List authorized customers from the session's active organization only. */
 export async function listCustomers(headers: Headers, query: URLSearchParams) {
-  const { orgId } = await requireActiveOrg(headers);
-  const branchId = query.get("branchId");
-  return withTenantDb(orgId, (db) =>
-    db
+  const { userId, orgId } = await requireActiveOrg(headers);
+  const requestedBranchId = query.get("branchId");
+  if (requestedBranchId && !z.string().uuid().safeParse(requestedBranchId).success) {
+    throw new ApiError(400, "INVALID", "Identifiant de succursale invalide.");
+  }
+
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "customers.view" });
+
+    const [membership] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+      .limit(1);
+    const roles = parseRoleList(membership?.role ?? "");
+    const organizationWide = roles.some((role) => role === "owner" || role === "admin");
+    let visibleBranchIds: string[] | null = null;
+
+    if (requestedBranchId) {
+      if (!organizationWide) {
+        const grants = await db
+          .select({ branchId: branchAccess.branchId })
+          .from(branchAccess)
+          .where(
+            and(
+              eq(branchAccess.userId, userId),
+              eq(branchAccess.orgId, orgId),
+              eq(branchAccess.branchId, requestedBranchId),
+            ),
+          )
+          .limit(1);
+        if (grants.length === 0) {
+          throw new ApiError(403, "FORBIDDEN", "Vous n’avez pas accès aux clients de cette succursale.");
+        }
+      } else {
+        // Do not disclose whether a foreign-tenant branch exists.
+        const branch = await db
+          .select({ id: branches.id })
+          .from(branches)
+          .where(and(eq(branches.id, requestedBranchId), eq(branches.orgId, orgId)))
+          .limit(1);
+        if (branch.length === 0) {
+          throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
+        }
+      }
+      visibleBranchIds = [requestedBranchId];
+    } else if (!organizationWide) {
+      const grants = await db
+        .select({ branchId: branchAccess.branchId })
+        .from(branchAccess)
+        .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId)));
+      visibleBranchIds = [...new Set(grants.map((grant) => grant.branchId))];
+      if (visibleBranchIds.length === 0) return [];
+    }
+
+    const conditions = [eq(customers.orgId, orgId)];
+    if (visibleBranchIds) conditions.push(inArray(customers.branchId, visibleBranchIds));
+
+    return db
       .select({
         id: customers.id,
         branchId: customers.branchId,
@@ -80,12 +138,14 @@ export async function listCustomers(headers: Headers, query: URLSearchParams) {
         phone: customers.phone,
         note: customers.note,
         creditMinor: customers.creditMinor,
+        creditUsdMinor: customers.creditUsdMinor,
+        creditCdfMinor: customers.creditCdfMinor,
         createdAt: customers.createdAt,
       })
       .from(customers)
-      .where(branchId ? eq(customers.branchId, branchId) : undefined)
-      .orderBy(customers.name),
-  );
+      .where(and(...conditions))
+      .orderBy(customers.name);
+  });
 }
 
 /** Create or update a customer (captures the WhatsApp number). */
@@ -152,8 +212,8 @@ export async function createSale(headers: Headers, raw: unknown) {
   const body = saleBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
 
-  if (!body.customerId && !body.customerName) {
-    throw new ApiError(400, "INVALID", "Un client est nécessaire pour la vente.");
+  if (body.paymentMethod === "credit" && !body.customerId && !body.customerName) {
+    throw new ApiError(400, "INVALID", "Un client est nécessaire pour une vente à crédit.");
   }
 
   return withTenantDb(orgId, async (db) => {
@@ -174,6 +234,15 @@ export async function createSale(headers: Headers, raw: unknown) {
           duplicate: true,
         };
       }
+    }
+
+    // Explicit owner authority for monetary exceptions. Active promotions are
+    // pre-approved by their creator and do not count as manual discounts.
+    if (body.discountMinor && body.discountMinor > 0 && !body.promotionId) {
+      await authorize(db, { userId, permission: "sales.discount" });
+    }
+    if (body.paymentMethod === "credit") {
+      await authorize(db, { userId, permission: "sales.credit" });
     }
 
     // Resolve the seller (member id + display name) for the receipt.
@@ -208,11 +277,11 @@ export async function createSale(headers: Headers, raw: unknown) {
         throw new ApiError(404, "NOT_FOUND", "Client introuvable.");
       }
       customerId = rows[0]!.id;
-    } else {
+    } else if (body.customerName) {
       const existing = await db
         .select({ id: customers.id })
         .from(customers)
-        .where(and(eq(customers.orgId, orgId), eq(customers.name, body.customerName!)))
+        .where(and(eq(customers.orgId, orgId), eq(customers.name, body.customerName)))
         .limit(1);
       if (existing[0]) {
         customerId = existing[0].id;
@@ -230,7 +299,7 @@ export async function createSale(headers: Headers, raw: unknown) {
             id: uuidv7(),
             orgId,
             branchId: body.branchId,
-            name: body.customerName!,
+            name: body.customerName,
             phone: body.customerPhone ?? null,
             creditMinor: 0,
             createdBy: userId,
@@ -300,9 +369,52 @@ export async function createSale(headers: Headers, raw: unknown) {
     for (const item of body.items) {
       if (item.variantId) {
         if (!item.productId) throw new ApiError(400, "INVALID_VARIANT", "Une variante doit être liée à un produit.");
-        const [variant] = await db.select({ id: productVariants.id }).from(productVariants).where(and(eq(productVariants.id, item.variantId), eq(productVariants.productId, item.productId), eq(productVariants.isActive, true))).limit(1);
+        const [variant] = await db.select({ id: productVariants.id }).from(productVariants).where(and(eq(productVariants.id, item.variantId), eq(productVariants.productId, item.productId), eq(productVariants.orgId, orgId), eq(productVariants.isActive, true))).limit(1);
         if (!variant) throw new ApiError(400, "INVALID_VARIANT", "Cette variante n’appartient pas au produit sélectionné.");
       }
+    }
+
+    // The server, not the browser, decides whether a submitted unit price is
+    // the configured price. Any free-text or negotiated line needs owner-only
+    // sales.price_override permission; variants inherit the base price when
+    // their currency-specific override is NULL.
+    let hasPriceOverride = false;
+    for (const item of body.items) {
+      if (!item.productId) {
+        hasPriceOverride = true;
+        continue;
+      }
+      const [basePrice] = await db
+        .select({ amountMinor: productPrices.amountMinor })
+        .from(productPrices)
+        .where(and(
+          eq(productPrices.productId, item.productId),
+          eq(productPrices.orgId, orgId),
+          eq(productPrices.currency, body.currency),
+        ))
+        .limit(1);
+      let standardPrice = basePrice?.amountMinor ?? null;
+      if (item.variantId) {
+        const [variant] = await db
+          .select({ priceUsdMinor: productVariants.priceUsdMinor, priceCdfMinor: productVariants.priceCdfMinor })
+          .from(productVariants)
+          .where(and(
+            eq(productVariants.id, item.variantId),
+            eq(productVariants.productId, item.productId),
+            eq(productVariants.orgId, orgId),
+            eq(productVariants.isActive, true),
+          ))
+          .limit(1);
+        const variantPrice = body.currency === "USD" ? variant?.priceUsdMinor : variant?.priceCdfMinor;
+        standardPrice = variantPrice ?? standardPrice;
+      }
+      if (standardPrice == null) {
+        throw new ApiError(400, "PRICE_MISSING", "Aucun prix standard n’est configuré pour cet article dans cette devise.");
+      }
+      if (item.unitPriceMinor !== Number(standardPrice)) hasPriceOverride = true;
+    }
+    if (hasPriceOverride) {
+      await authorize(db, { userId, permission: "sales.price_override" });
     }
 
     const saleId = uuidv7();
@@ -328,6 +440,12 @@ export async function createSale(headers: Headers, raw: unknown) {
       .returning({ id: sales.id });
 
     const itemIds = body.items.map(() => uuidv7());
+    const costSnapshots = await Promise.all(body.items.map(async (it) => {
+      if (!it.productId) return null;
+      const [product] = await db.select({ costUsdMinor: products.costUsdMinor, costCdfMinor: products.costCdfMinor })
+        .from(products).where(and(eq(products.id, it.productId), eq(products.orgId, orgId))).limit(1);
+      return body.currency === "USD" ? product?.costUsdMinor ?? null : product?.costCdfMinor ?? null;
+    }));
     await db
       .insert(salesItems)
       .values(
@@ -340,6 +458,8 @@ export async function createSale(headers: Headers, raw: unknown) {
           name: it.name,
           qty: it.qty,
           unitPriceMinor: it.unitPriceMinor,
+          unitCostMinor: costSnapshots[i] ?? null,
+          costCurrency: costSnapshots[i] == null ? null : body.currency,
           totalMinor: it.qty * it.unitPriceMinor,
         })),
       );
@@ -367,13 +487,15 @@ export async function createSale(headers: Headers, raw: unknown) {
       const paidMinor = totalMinor - discountMinor;
       await db
         .update(customers)
-        .set({ creditMinor: sql`${customers.creditMinor} + ${paidMinor}`, updatedAt: new Date() })
-        .where(eq(customers.id, customerId));
+        .set(body.currency === "USD"
+          ? { creditUsdMinor: sql`${customers.creditUsdMinor} + ${paidMinor}`, updatedAt: new Date() }
+          : { creditCdfMinor: sql`${customers.creditCdfMinor} + ${paidMinor}`, updatedAt: new Date() })
+        .where(and(eq(customers.id, customerId), eq(customers.orgId, orgId)));
     }
 
     await db.insert(activityLog).values({
       orgId, actorId: userId, actorName: sellerName, action: "Vente créée",
-      detail: { saleId: saleRow!.id, totalMinor, discountMinor, currency: body.currency, paymentMethod: body.paymentMethod, promotionName, itemCount: body.items.length },
+      detail: { saleId: saleRow!.id, totalMinor, discountMinor, currency: body.currency, paymentMethod: body.paymentMethod, promotionName, itemCount: body.items.length, hasPriceOverride },
     });
 
     return {
@@ -402,6 +524,36 @@ async function myMemberId(userId: string, orgId: string): Promise<string> {
   });
 }
 
+/**
+ * Apply branch grants to sales reads. Owners and org admins may request the
+ * complete organization; other members see only explicitly assigned branches.
+ */
+async function visibleSalesBranches(
+  db: import("../db/tenant").TenantDb,
+  orgId: string,
+  userId: string,
+  requestedBranchId: string | null,
+): Promise<string[] | null> {
+  const [member] = await db
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
+    .limit(1);
+  const roles = parseRoleList(member?.role ?? "");
+  if (roles.some((role) => role === "owner" || role === "admin")) {
+    return requestedBranchId ? [requestedBranchId] : null;
+  }
+  const grants = await db
+    .select({ branchId: branchAccess.branchId })
+    .from(branchAccess)
+    .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId)));
+  const allowed = grants.map((grant) => grant.branchId);
+  if (requestedBranchId && !allowed.includes(requestedBranchId)) {
+    throw new ApiError(403, "FORBIDDEN", "Vous n’avez pas accès aux ventes de cette succursale.");
+  }
+  return requestedBranchId ? [requestedBranchId] : allowed;
+}
+
 /** Recent sales history for the active org (optionally per branch). */
 export async function listSales(headers: Headers, query: URLSearchParams) {
   const { userId, orgId } = await requireActiveOrg(headers);
@@ -409,22 +561,26 @@ export async function listSales(headers: Headers, query: URLSearchParams) {
   const mine = query.get("mine") === "1";
   const today = query.get("today") === "1";
   const limit = Math.min(Math.max(parseInt(query.get("limit") ?? "30", 10) || 30, 1), 100);
-  const conditions: SQL[] = [];
-  if (branchId) conditions.push(eq(sales.branchId, branchId));
-  if (mine) conditions.push(eq(sales.sellerMemberId, await myMemberId(userId, orgId)));
-  if (today) {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    conditions.push(gte(sales.createdAt, start));
-  }
-  return withTenantDb(orgId, (db) =>
-    db
+  const mineMemberId = mine ? await myMemberId(userId, orgId) : null;
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "sales.view" });
+    const conditions: SQL[] = [eq(sales.orgId, orgId)];
+    if (today) {
+      const [organization] = await db.select({ timezone: organizations.timezone }).from(organizations).where(eq(organizations.id, orgId)).limit(1);
+      const start = calendarPeriodStart("day", organization?.timezone ?? "Africa/Kinshasa");
+      if (start) conditions.push(gte(sales.createdAt, start));
+    }
+    const visibleBranches = await visibleSalesBranches(db, orgId, userId, branchId);
+    if (visibleBranches) conditions.push(inArray(sales.branchId, visibleBranches));
+    if (mineMemberId) conditions.push(eq(sales.sellerMemberId, mineMemberId));
+    return db
       .select({
         id: sales.id,
         branchId: sales.branchId,
         customerId: sales.customerId,
         sellerName: sales.sellerName,
         totalMinor: sales.totalMinor,
+        discountMinor: sales.discountMinor,
         currency: sales.currency,
         paymentMethod: sales.paymentMethod,
         status: sales.status,
@@ -433,8 +589,8 @@ export async function listSales(headers: Headers, query: URLSearchParams) {
       .from(sales)
       .where(conditions.length ? and(...conditions) : undefined)
       .orderBy(desc(sales.createdAt))
-      .limit(limit),
-  );
+      .limit(limit);
+  });
 }
 
 /**
@@ -445,24 +601,36 @@ export async function salesTodayStats(headers: Headers, query: URLSearchParams) 
   const { userId, orgId } = await requireActiveOrg(headers);
   const branchId = query.get("branchId");
   const mine = query.get("mine") === "1";
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  const where = and(
-    gte(sales.createdAt, start),
-    ...(branchId ? [eq(sales.branchId, branchId)] : []),
-    ...(mine ? [eq(sales.sellerMemberId, await myMemberId(userId, orgId))] : []),
-  );
-  const row = await withTenantDb(orgId, (db) =>
-    db
+  const mineMemberId = mine ? await myMemberId(userId, orgId) : null;
+  return withTenantDb(orgId, async (db) => {
+    await authorize(db, { userId, permission: "sales.view" });
+    const [organization] = await db.select({ timezone: organizations.timezone }).from(organizations).where(eq(organizations.id, orgId)).limit(1);
+    const start = calendarPeriodStart("day", organization?.timezone ?? "Africa/Kinshasa")!;
+    const visibleBranches = await visibleSalesBranches(db, orgId, userId, branchId);
+    const conditions: SQL[] = [
+      eq(sales.orgId, orgId),
+      eq(sales.status, "completed"),
+      gte(sales.createdAt, start),
+    ];
+    if (visibleBranches) conditions.push(inArray(sales.branchId, visibleBranches));
+    if (mineMemberId) conditions.push(eq(sales.sellerMemberId, mineMemberId));
+    const rows = await db
       .select({
+        currency: sales.currency,
         count: sql<number>`count(*)::int`,
-        totalMinor: sql<number>`coalesce(sum(${sales.totalMinor}), 0)::bigint`,
+        totalMinor: sql<number>`coalesce(sum(${sales.totalMinor} - ${sales.discountMinor}), 0)::bigint`,
       })
       .from(sales)
-      .where(where),
-  );
-  const r = row[0] ?? { count: 0, totalMinor: 0 };
-  return { count: Number(r.count), totalMinor: Number(r.totalMinor) };
+      .where(and(...conditions))
+      .groupBy(sales.currency);
+    const totalByCurrency: { USD: number; CDF: number } = { USD: 0, CDF: 0 };
+    let count = 0;
+    for (const row of rows) {
+      if (row.currency === "USD" || row.currency === "CDF") totalByCurrency[row.currency] = Number(row.totalMinor);
+      count += Number(row.count);
+    }
+    return { count, totalByCurrency };
+  });
 }
 
 /**
@@ -477,9 +645,10 @@ export async function sellerPerformance(headers: Headers, query: URLSearchParams
   const memberId = await myMemberId(userId, orgId);
   const branchId = query.get("branchId");
   const period = query.get("period");
-  const bounds = periodStart(period);
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "sales.view" });
+    const [organization] = await db.select({ timezone: organizations.timezone }).from(organizations).where(eq(organizations.id, orgId)).limit(1);
+    const bounds = periodStart(period, organization?.timezone ?? "Africa/Kinshasa");
     const conds = [
       eq(sales.orgId, orgId),
       eq(sales.sellerMemberId, memberId),
@@ -488,7 +657,7 @@ export async function sellerPerformance(headers: Headers, query: URLSearchParams
       ...(branchId ? [eq(sales.branchId, branchId)] : []),
     ];
     const [ca, voided, refunded, productsRows, memberRow] = await Promise.all([
-      db.select({ total: sql<number>`coalesce(sum(${sales.totalMinor}), 0)::bigint`, count: sql<number>`count(*)::int` }).from(sales).where(and(...conds)),
+      db.select({ total: sql<number>`coalesce(sum(${sales.totalMinor} - ${sales.discountMinor}), 0)::bigint`, count: sql<number>`count(*)::int` }).from(sales).where(and(...conds)),
       db.select({ n: sql<number>`count(*)::int` }).from(sales).where(and(eq(sales.orgId, orgId), eq(sales.sellerMemberId, memberId), eq(sales.status, "voided"))),
       db.select({ n: sql<number>`count(*)::int` }).from(sales).where(and(eq(sales.orgId, orgId), eq(sales.sellerMemberId, memberId), eq(sales.status, "refunded"))),
       db.select({ qty: sql<number>`coalesce(sum(${salesItems.qty}), 0)::int` }).from(salesItems).innerJoin(sales, eq(salesItems.saleId, sales.id)).where(and(...conds)),
@@ -512,13 +681,12 @@ export async function sellerPerformance(headers: Headers, query: URLSearchParams
   });
 }
 
-/** Début de période (jour/semaine/mois) pour la performance vendeur. */
-function periodStart(period: string | null): Date | null {
+/** Début de période calendaire dans le fuseau de l'entreprise. */
+function periodStart(period: string | null, timeZone: string): Date | null {
   if (!period || period === "all") return null;
-  const now = new Date();
-  if (period === "day") { const d = new Date(now); d.setHours(0, 0, 0, 0); return d; }
-  if (period === "week") { const d = new Date(now); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - d.getDay()); return d; }
-  if (period === "month") { const d = new Date(now); d.setDate(1); d.setHours(0, 0, 0, 0); return d; }
+  if (period === "day" || period === "week" || period === "month") {
+    return calendarPeriodStart(period, timeZone);
+  }
   return null;
 }
 
@@ -543,6 +711,7 @@ export async function cancelSale(headers: Headers, saleId: string) {
         branchId: sales.branchId,
         customerId: sales.customerId,
         paymentMethod: sales.paymentMethod,
+        currency: sales.currency,
         totalMinor: sales.totalMinor,
         discountMinor: sales.discountMinor,
         status: sales.status,
@@ -553,6 +722,10 @@ export async function cancelSale(headers: Headers, saleId: string) {
     if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
     if (sale.status !== "completed") {
       throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être annulée.");
+    }
+    if (sale.paymentMethod === "credit" && (await db.select({ id: receivablePayments.id }).from(receivablePayments)
+      .where(and(eq(receivablePayments.orgId, orgId), eq(receivablePayments.saleId, saleId))).limit(1)).length) {
+      throw new ApiError(409, "PAYMENT_ALREADY_RECORDED", "Cette vente a déjà reçu un règlement. Traitez d’abord le remboursement du règlement pour préserver la comptabilité.");
     }
 
     // Restauration du stock : une ligne `return` positive par produit stocké.
@@ -591,10 +764,10 @@ export async function cancelSale(headers: Headers, saleId: string) {
       const paidMinor = Number(sale.totalMinor) - Number(sale.discountMinor);
       await db
         .update(customers)
-        .set(
-          { creditMinor: sql`GREATEST(${customers.creditMinor} - ${paidMinor}, 0)`, updatedAt: new Date() },
-        )
-        .where(eq(customers.id, sale.customerId));
+        .set(sale.currency === "USD"
+          ? { creditUsdMinor: sql`GREATEST(${customers.creditUsdMinor} - ${paidMinor}, 0)`, updatedAt: new Date() }
+          : { creditCdfMinor: sql`GREATEST(${customers.creditCdfMinor} - ${paidMinor}, 0)`, updatedAt: new Date() })
+        .where(and(eq(customers.id, sale.customerId), eq(customers.orgId, orgId)));
     }
 
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente annulée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });
@@ -622,6 +795,7 @@ export async function refundSale(headers: Headers, saleId: string) {
         branchId: sales.branchId,
         customerId: sales.customerId,
         paymentMethod: sales.paymentMethod,
+        currency: sales.currency,
         totalMinor: sales.totalMinor,
         discountMinor: sales.discountMinor,
         status: sales.status,
@@ -632,6 +806,10 @@ export async function refundSale(headers: Headers, saleId: string) {
     if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
     if (sale.status !== "completed") {
       throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être remboursée.");
+    }
+    if (sale.paymentMethod === "credit" && (await db.select({ id: receivablePayments.id }).from(receivablePayments)
+      .where(and(eq(receivablePayments.orgId, orgId), eq(receivablePayments.saleId, saleId))).limit(1)).length) {
+      throw new ApiError(409, "PAYMENT_ALREADY_RECORDED", "Cette vente a déjà reçu un règlement. Traitez d’abord le remboursement du règlement pour préserver la comptabilité.");
     }
 
     // Restauration du stock.
@@ -670,10 +848,10 @@ export async function refundSale(headers: Headers, saleId: string) {
       const paidMinor = Number(sale.totalMinor) - Number(sale.discountMinor);
       await db
         .update(customers)
-        .set(
-          { creditMinor: sql`GREATEST(${customers.creditMinor} - ${paidMinor}, 0)`, updatedAt: new Date() },
-        )
-        .where(eq(customers.id, sale.customerId));
+        .set(sale.currency === "USD"
+          ? { creditUsdMinor: sql`GREATEST(${customers.creditUsdMinor} - ${paidMinor}, 0)`, updatedAt: new Date() }
+          : { creditCdfMinor: sql`GREATEST(${customers.creditCdfMinor} - ${paidMinor}, 0)`, updatedAt: new Date() })
+        .where(and(eq(customers.id, sale.customerId), eq(customers.orgId, orgId)));
     }
 
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente remboursée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });

@@ -26,47 +26,13 @@ import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
 import { sales, salesItems, customers } from "../db/schema/sales";
 import { products } from "../db/schema/catalog";
-import { branches } from "../db/schema/org";
+import { branches, organizations } from "../db/schema/org";
+import { calendarPeriodStart } from "../lib/calendar";
 import { expenses } from "../db/schema/sections";
 
 /** Périodes supportées par le tableau de bord. */
 export const REPORT_PERIODS = ["day", "week", "month", "year", "all"] as const;
 export type ReportPeriod = (typeof REPORT_PERIODS)[number];
-
-interface PeriodBounds {
-  /** Instant de début (00:00) ou null = toutes les ventes. */
-  start: Date | null;
-}
-
-/**
- * Borne de début d'une période, en heure locales du serveur (zone UTC du
- * runtime, cohérent avec la façon dont les ventes sont horodatées).
- * - day   : aujourd'hui à 00:00
- * - week  : lundi de la semaine courante à 00:00
- * - month : 1er du mois à 00:00
- * - year  : 1er janvier à 00:00
- * - all   : null (pas de filtrage temporel)
- */
-function periodBounds(period: ReportPeriod): PeriodBounds {
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  if (period === "day") return { start };
-  if (period === "week") {
-    const day = start.getDay(); // 0 = dimanche
-    const diff = day === 0 ? -6 : 1 - day; // revenir au lundi
-    start.setDate(start.getDate() + diff);
-    return { start };
-  }
-  if (period === "month") {
-    start.setDate(1);
-    return { start };
-  }
-  if (period === "year") {
-    start.setMonth(0, 1);
-    return { start };
-  }
-  return { start: null };
-}
 
 /** Normalise une période utilisateur en `ReportPeriod` valide. */
 function normalizePeriod(raw: string | null): ReportPeriod {
@@ -83,13 +49,16 @@ function toNum(v: unknown): number {
 
 /** Agrège un flux de montants par devise en { USD, CDF, total }. */
 function bucketByCurrency(rows: Array<{ currency: string; amount: unknown }>) {
-  const out: { USD: number; CDF: number; total: number } = { USD: 0, CDF: 0, total: 0 };
+  const out: { USD: number; CDF: number; total: number | null } = { USD: 0, CDF: 0, total: 0 };
+  const currencies = new Set<string>();
   for (const r of rows) {
     const amt = toNum(r.amount);
     if (r.currency === "USD") out.USD += amt;
     else if (r.currency === "CDF") out.CDF += amt;
-    out.total += amt;
+    currencies.add(r.currency);
   }
+  // Currency totals are never added together: dollars + francs are not a unit.
+  out.total = currencies.has("USD") && currencies.has("CDF") ? null : out.USD + out.CDF;
   return out;
 }
 
@@ -104,7 +73,11 @@ async function caForPeriod(
   orgId: string,
   start: Date | null,
   branchId: string | null,
-): Promise<{ revenue: { USD: number; CDF: number; total: number }; count: number }> {
+): Promise<{
+  revenue: { USD: number; CDF: number; total: number | null };
+  count: number;
+  countByCurrency: { USD: number; CDF: number };
+}> {
   const conditions = [
     eq(sales.orgId, orgId),
     eq(sales.status, "completed"),
@@ -114,15 +87,20 @@ async function caForPeriod(
   const rows = await db
     .select({
       currency: sales.currency,
-      amount: sql<number>`sum(${sales.totalMinor})::bigint`,
+      amount: sql<number>`sum(${sales.totalMinor} - ${sales.discountMinor})::bigint`,
       count: sql<number>`count(*)::int`,
     })
     .from(sales)
     .where(and(...conditions))
     .groupBy(sales.currency);
+  const countByCurrency = { USD: 0, CDF: 0 };
   let count = 0;
-  for (const r of rows) count += toNum(r.count);
-  return { revenue: bucketByCurrency(rows), count };
+  for (const r of rows) {
+    const rowCount = toNum(r.count);
+    count += rowCount;
+    if (r.currency === "USD" || r.currency === "CDF") countByCurrency[r.currency] = rowCount;
+  }
+  return { revenue: bucketByCurrency(rows), count, countByCurrency };
 }
 
 /**
@@ -141,13 +119,16 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
 
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "reports.view" });
-    const bounds = periodBounds(period);
+    const [organization] = await db.select({ timezone: organizations.timezone }).from(organizations)
+      .where(eq(organizations.id, orgId)).limit(1);
+    const timeZone = organization?.timezone ?? "Africa/Kinshasa";
+    const bounds = { start: calendarPeriodStart(period, timeZone) };
 
     // ---- CA par période (jour / semaine / mois / année / total) ----------
-    const dayBounds = periodBounds("day");
-    const weekBounds = periodBounds("week");
-    const monthBounds = periodBounds("month");
-    const yearBounds = periodBounds("year");
+    const dayBounds = { start: calendarPeriodStart("day", timeZone) };
+    const weekBounds = { start: calendarPeriodStart("week", timeZone) };
+    const monthBounds = { start: calendarPeriodStart("month", timeZone) };
+    const yearBounds = { start: calendarPeriodStart("year", timeZone) };
     const [day, week, month, year, all] = await Promise.all([
       caForPeriod(db, orgId, dayBounds.start, branchId),
       caForPeriod(db, orgId, weekBounds.start, branchId),
@@ -199,42 +180,54 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
     const topProducts = ranked.slice(0, 8);
     const flopProducts = ranked.slice(-8).reverse();
 
-    // ---- Bénéfice brut + marge (coût dans la devise de la vente) --------
-    // Un produit sans coût d'achat dans la devise de la vente contribue un
-    // bénéfice de 0 (comme computeMargin : on ne fabrique pas un chiffre).
+    // ---- Bénéfice historique exact uniquement si tous les coûts snapshots existent.
+    // Les lignes plus anciennes (ou produits sans coût défini à la vente) restent
+    // null : le coût catalogue actuel n'est jamais substitué à un coût historique.
     const profitRows = await db
       .select({
         currency: sales.currency,
-        revenue: sql<number>`sum(${salesItems.totalMinor})::bigint`,
-        cost: sql<number>`sum(
-          case
-            when (${sales.currency} = 'USD' and ${products.costUsdMinor} is not null)
-              or (${sales.currency} = 'CDF' and ${products.costCdfMinor} is not null)
-            then ${salesItems.qty} * (case when ${sales.currency} = 'USD' then ${products.costUsdMinor} else ${products.costCdfMinor} end)
-            else 0
-          end
-        )::bigint`,
+        cost: sql<number>`sum(case
+          when ${salesItems.unitCostMinor} is not null and ${salesItems.costCurrency} = ${sales.currency}
+          then ${salesItems.qty} * ${salesItems.unitCostMinor}
+          else 0 end)::bigint`,
+        missingCostCount: sql<number>`sum(case
+          when ${salesItems.productId} is null
+            or ${salesItems.unitCostMinor} is null
+            or ${salesItems.costCurrency} IS DISTINCT FROM ${sales.currency}
+          then 1 else 0 end)::int`,
       })
       .from(salesItems)
       .innerJoin(sales, eq(salesItems.saleId, sales.id))
-      .innerJoin(products, eq(salesItems.productId, products.id))
+      .leftJoin(products, eq(salesItems.productId, products.id))
       .where(and(...productConds))
       .groupBy(sales.currency);
-    const profitBuckets = bucketByCurrency(profitRows.map((r) => ({
-      currency: r.currency,
-      amount: toNum(r.revenue) - toNum(r.cost),
-    })));
+    const knownCosts: { USD: number; CDF: number } = { USD: 0, CDF: 0 };
+    const incompleteCosts: { USD: boolean; CDF: boolean } = { USD: false, CDF: false };
+    for (const row of profitRows) {
+      if (row.currency === "USD" || row.currency === "CDF") {
+        knownCosts[row.currency] = toNum(row.cost);
+        incompleteCosts[row.currency] = toNum(row.missingCostCount) > 0;
+      }
+    }
+    const profitBuckets = {
+      USD: incompleteCosts.USD ? null : selected.revenue.USD - knownCosts.USD,
+      CDF: incompleteCosts.CDF ? null : selected.revenue.CDF - knownCosts.CDF,
+      total: null,
+    };
     const marginPct = {
-      USD: selected.revenue.USD > 0
+      USD: profitBuckets.USD != null && selected.revenue.USD > 0
         ? Math.round((profitBuckets.USD * 1000) / selected.revenue.USD) / 10
         : null,
-      CDF: selected.revenue.CDF > 0
+      CDF: profitBuckets.CDF != null && selected.revenue.CDF > 0
         ? Math.round((profitBuckets.CDF * 1000) / selected.revenue.CDF) / 10
         : null,
     };
 
     // ---- Dépenses (sorties d'argent hors caisse) -------------------------
-    const expenseConds = [eq(expenses.orgId, orgId)];
+    const expenseConds = [
+      eq(expenses.orgId, orgId),
+      ...(bounds.start ? [gte(expenses.createdAt, bounds.start)] : []),
+    ];
     if (branchId) expenseConds.push(eq(expenses.branchId, branchId));
     const expenseRows = await db
       .select({ currency: expenses.currency, amount: sql<number>`sum(${expenses.amountMinor})::bigint` })
@@ -252,7 +245,11 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         .from(customers)
         .where(and(...customerConds)),
       db
-        .select({ total: sql<number>`coalesce(sum(${customers.creditMinor}), 0)::bigint` })
+        .select({
+          USD: sql<number>`coalesce(sum(${customers.creditUsdMinor}), 0)::bigint`,
+          CDF: sql<number>`coalesce(sum(${customers.creditCdfMinor}), 0)::bigint`,
+          legacyUndenominated: sql<number>`coalesce(sum(${customers.creditMinor}), 0)::bigint`,
+        })
         .from(customers)
         .where(and(...customerConds)),
     ]);
@@ -265,6 +262,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       from branch_stock bs
       join products p on p.id = bs.product_id
       where bs.org_id = ${orgId}
+        ${branchId ? sql`and bs.branch_id = ${branchId}` : sql``}
     `);
     const stockValueResult = stockValueRow.rows[0] as { usd?: number; cdf?: number } | undefined;
     const stockValue = { USD: toNum(stockValueResult?.usd), CDF: toNum(stockValueResult?.cdf) };
@@ -275,7 +273,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         branchId: branches.id,
         name: branches.name,
         currency: sales.currency,
-        revenue: sql<number>`sum(${sales.totalMinor})::bigint`,
+        revenue: sql<number>`sum(${sales.totalMinor} - ${sales.discountMinor})::bigint`,
         count: sql<number>`count(*)::int`,
       })
       .from(sales)
@@ -284,29 +282,29 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         eq(sales.orgId, orgId),
         eq(sales.status, "completed"),
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
+        ...(branchId ? [eq(sales.branchId, branchId)] : []),
       ))
       .groupBy(branches.id, branches.name, sales.currency)
-      .orderBy(desc(sql`sum(${sales.totalMinor})`));
+      .orderBy(desc(sql`sum(${sales.totalMinor} - ${sales.discountMinor})`));
 
     // ---- Performance par vendeur (CA, ventes, annulations) ---------------
     const sellerRows = await db
       .select({
         sellerName: sales.sellerName,
         currency: sales.currency,
-        revenue: sql<number>`sum(${sales.totalMinor})::bigint`,
-        count: sql<number>`count(*)::int`,
+        revenue: sql<number>`sum(case when ${sales.status} = 'completed' then ${sales.totalMinor} - ${sales.discountMinor} else 0 end)::bigint`,
+        count: sql<number>`sum(case when ${sales.status} = 'completed' then 1 else 0 end)::int`,
         voided: sql<number>`sum(case when ${sales.status} = 'voided' then 1 else 0 end)::int`,
         refunded: sql<number>`sum(case when ${sales.status} = 'refunded' then 1 else 0 end)::int`,
       })
       .from(sales)
       .where(and(
         eq(sales.orgId, orgId),
-        eq(sales.status, "completed"),
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
         ...(branchId ? [eq(sales.branchId, branchId)] : []),
       ))
       .groupBy(sales.sellerName, sales.currency)
-      .orderBy(desc(sql`sum(${sales.totalMinor})`));
+      .orderBy(desc(sql`sum(case when ${sales.status} = 'completed' then ${sales.totalMinor} - ${sales.discountMinor} else 0 end)`));
 
     return {
       period,
@@ -316,9 +314,11 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       avgBasket:
         selected.count > 0
           ? {
-              USD: Math.round(selected.revenue.USD / selected.count),
-              CDF: Math.round(selected.revenue.CDF / selected.count),
-              total: Math.round(selected.revenue.total / selected.count),
+              USD: selected.countByCurrency.USD > 0 ? Math.round(selected.revenue.USD / selected.countByCurrency.USD) : 0,
+              CDF: selected.countByCurrency.CDF > 0 ? Math.round(selected.revenue.CDF / selected.countByCurrency.CDF) : 0,
+              total: selected.countByCurrency.USD > 0 && selected.countByCurrency.CDF > 0
+                ? null
+                : selected.revenue.total == null ? null : Math.round(selected.revenue.total / selected.count),
             }
           : { USD: 0, CDF: 0, total: 0 },
       customersCount: toNum(customerCount[0]?.n),
@@ -326,7 +326,11 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       marginPct,
       expenses: expensesTotal,
       stockValue,
-      receivables: toNum(receivableRow[0]?.total),
+      receivables: {
+        USD: toNum(receivableRow[0]?.USD),
+        CDF: toNum(receivableRow[0]?.CDF),
+        legacyUndenominated: toNum(receivableRow[0]?.legacyUndenominated),
+      },
       topProducts,
       flopProducts,
       branches: branchRows.map((b) => ({

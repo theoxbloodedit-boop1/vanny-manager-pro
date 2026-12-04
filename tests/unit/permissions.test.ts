@@ -77,6 +77,13 @@ describe("roleHasPermission — role resolution", () => {
     expect(roleHasPermission("cashier", "cash.open")).toBe(true);
     expect(roleHasPermission("cashier", "reports.view")).toBe(false);
     expect(roleHasPermission("seller", "sales.create")).toBe(true);
+    expect(roleHasPermission("owner", "sales.discount")).toBe(true);
+    expect(roleHasPermission("owner", "sales.credit")).toBe(true);
+    expect(roleHasPermission("owner", "sales.price_override")).toBe(true);
+    expect(roleHasPermission("admin", "sales.discount")).toBe(false);
+    expect(roleHasPermission("seller", "sales.discount")).toBe(false);
+    expect(roleHasPermission("cashier", "sales.credit")).toBe(false);
+    expect(roleHasPermission("seller", "sales.price_override")).toBe(false);
     expect(roleHasPermission("seller", "cash.open")).toBe(false);
     expect(roleHasPermission("seller", "inventory.view")).toBe(true);
     expect(roleHasPermission("seller", "inventory.adjust")).toBe(false);

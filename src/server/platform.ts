@@ -2,11 +2,11 @@
  * PHASE 6.2 — PLATFORM ADMIN SURFACE + BILLING (ADR-0019) — service layer.
  *
  * This is the "SaaS admin dashboard" service. It is reachable ONLY through
- * operator-gated API routes. Every function here:
+ * platform-admin-gated API routes. Every function here:
  *
- *   1. REQUIRES an authenticated session whose email is in the
- *      `PLATFORM_OPERATOR_EMAILS` allowlist (fail-closed) — reuses the
- *      operator gate from ADR-0016 (`requireOperator`).
+ *   1. REQUIRES an authenticated, verified session whose email is in the
+ *      separate `PLATFORM_ADMIN_EMAILS` allowlist (fail-closed); the Operator
+ *      scope continues to use `PLATFORM_OPERATOR_EMAILS`.
  *   2. READS TENANT DATA CROSS-TENANT via `getDb()` (the schema-owner role),
  *      NOT through `withTenantDb()`. That is the whole point of a platform
  *      admin — and it is why the ROADMAP Phase-6.2 gate exists.
@@ -22,7 +22,7 @@
  * integration (capture/settlement) is deliberately OUT of scope for v1; the
  * `amount_minor` records what the plan costs, nothing is charged here.
  */
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { desc, eq, inArray, sql } from "drizzle-orm";
 import * as z from "zod";
 import { getAuth } from "../auth";
 import { getAuthDb } from "../auth/db";
@@ -36,7 +36,6 @@ import { members, users } from "../db/schema/auth";
 import { products } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
-import { isAuthorizedPlatformOperator } from "./operator-token";
 
 /* ------------------------------------------------------------------ *
  * Static plan catalog (the source of truth for plan codes + pricing)
@@ -75,40 +74,30 @@ export function getPlanDef(code: string): PlanDef | undefined {
 }
 
 /* ------------------------------------------------------------------ *
- * Operator gate (ADR-0016) — re-implemented locally so this module is
- * self-contained and does not import the phone-auth service (which pulls in
- * sign-up/sign-in helpers we do not need here).
+ * SaaS platform-administrator gate — separate from the Operator allowlist.
+ * An empty PLATFORM_ADMIN_EMAILS allowlist fails closed.
  * ------------------------------------------------------------------ */
 
-/**
- * Authenticated session + authorized platform operator (fail-closed allowlist).
- * The session IS the identity.
- */
-export async function requireOperator(
+export function isAuthorizedPlatformAdmin(email: string): boolean {
+  const raw = process.env.PLATFORM_ADMIN_EMAILS;
+  if (!raw?.trim()) return false;
+  return raw.split(",").some((entry) => entry.trim().toLowerCase() === email.trim().toLowerCase());
+}
+
+/** Authenticated, verified platform-administrator session (fail-closed). */
+export async function requirePlatformAdmin(
   headers: Headers,
 ): Promise<{ operatorId: string; operatorEmail: string }> {
-  const auth = getAuth();
-  const session = await auth.api.getSession({ headers });
+  const session = await getAuth().api.getSession({ headers });
   const user = session?.user;
   if (!user?.id || !user?.email) {
     throw new ApiError(401, "UNAUTHORIZED", "Authentification requise");
   }
-  if (!isAuthorizedPlatformOperator(user.email)) {
-    throw new ApiError(
-      403,
-      "FORBIDDEN",
-      "Cette action est réservée aux opérateurs de la plateforme.",
-    );
-  }
-  // ADR-0033: the operator allowlist alone is not enough — the email must also
-  // be verified. Otherwise anyone who registers with an operator's email before
-  // the operator does would inherit cross-tenant platform access.
   if (!user.emailVerified) {
-    throw new ApiError(
-      403,
-      "FORBIDDEN",
-      "Email de l'opérateur non vérifié — vérification requise pour la plateforme.",
-    );
+    throw new ApiError(403, "FORBIDDEN", "Email de l’administrateur SaaS non vérifié.");
+  }
+  if (!isAuthorizedPlatformAdmin(user.email)) {
+    throw new ApiError(403, "FORBIDDEN", "Cette action est réservée à l’administration SaaS.");
   }
   return { operatorId: user.id, operatorEmail: user.email };
 }
@@ -174,7 +163,7 @@ export interface OrgRow {
 export async function listOrganizations(
   headers: Headers,
 ): Promise<{ organizations: OrgRow[]; total: number }> {
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
 
   // Audit BEFORE serving (fail-closed: if the audit write fails, the read
@@ -313,7 +302,7 @@ export async function getOrgDetail(
   headers: Headers,
   orgId: string,
 ): Promise<OrgDetail> {
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
 
   // Validate the org exists first (fail-closed on unknown id).
@@ -483,7 +472,7 @@ export async function updateSubscription(
   raw: unknown,
 ): Promise<{ subscription: SubscriptionUpdate; action: string }> {
   const body = updateSubscriptionBody.parse(raw);
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
 
   // Ensure the org exists (fail-closed).
@@ -639,7 +628,7 @@ export async function listBillingEvents(
   headers: Headers,
   limit = 50,
 ): Promise<{ events: BillingEventRow[] }> {
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
   // Cross-tenant read → audit (org_list scope, detail = billing ledger).
   await auditAccess(operatorId, "org_list", null, "billing ledger");
@@ -695,7 +684,7 @@ export async function listAccessLog(
   headers: Headers,
   limit = 50,
 ): Promise<{ entries: AccessLogRow[] }> {
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
   // Reading the access log is itself a cross-tenant read → audit it.
   await auditAccess(operatorId, "org_list", null, "access log");
@@ -725,16 +714,15 @@ export async function listAccessLog(
   };
 }
 
-/** Platform summary stats (operator-gated, cross-tenant read → audited). */
+/** Platform summary stats (platform-admin-gated, cross-tenant read → audited). */
 export async function platformStats(headers: Headers): Promise<{
   totalOrgs: number;
   totalMembers: number;
   totalBranches: number;
   totalProducts: number;
   plans: Record<string, number>;
-  revenue30dMinor: number;
 }> {
-  const { operatorId } = await requireOperator(headers);
+  const { operatorId } = await requirePlatformAdmin(headers);
   const db = getAuthDb();
   await auditAccess(operatorId, "org_list", null, "platform stats");
 
@@ -759,26 +747,11 @@ export async function platformStats(headers: Headers): Promise<{
   const plans: Record<string, number> = { free: 0, pro: 0, enterprise: 0 };
   for (const r of planRows) plans[r.plan] = r.c;
 
-  const revenueRows = await db
-    .select({ amountMinor: subscriptions.amountMinor })
-    .from(subscriptions)
-    .where(
-      and(
-        sql`${subscriptions.status} IN ('active', 'trialing', 'past_due')`,
-        sql`${subscriptions.currentPeriodStart} >= now() - interval '30 days'`,
-      ),
-    );
-  const revenue30dMinor = revenueRows.reduce(
-    (sum, r) => sum + (r.amountMinor ?? 0),
-    0,
-  );
-
   return {
     totalOrgs: orgCount[0]?.c ?? 0,
     totalMembers: memberCount[0]?.c ?? 0,
     totalBranches: branchCount[0]?.c ?? 0,
     totalProducts: productCount[0]?.c ?? 0,
     plans,
-    revenue30dMinor,
   };
 }

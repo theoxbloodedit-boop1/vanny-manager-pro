@@ -25,6 +25,10 @@ export const PERMISSIONS = [
   "inventory.transfer",
   // sales
   "sales.create",
+  // Owner-only by default: monetary exceptions require explicit owner authority.
+  "sales.discount",
+  "sales.credit",
+  "sales.price_override",
   "sales.view",
   "sales.cancel",
   "sales.refund",

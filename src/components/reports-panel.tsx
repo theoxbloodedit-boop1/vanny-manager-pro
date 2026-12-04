@@ -12,6 +12,7 @@ import {
   ArrowUpRight,
   ArrowDownRight,
 } from "lucide-react";
+import { formatMinor, type Currency } from "@/lib/money";
 import {
   ApiErrorText,
   Badge,
@@ -33,25 +34,25 @@ import {
  */
 
 interface ReportRow {
-  revenue: { USD: number; CDF: number; total: number };
+  revenue: { USD: number; CDF: number; total: number | null };
   salesCount: number;
-  avgBasket: { USD: number; CDF: number; total: number };
+  avgBasket: { USD: number; CDF: number; total: number | null };
   customersCount: number;
-  grossProfit: { USD: number; CDF: number; total: number };
+  grossProfit: { USD: number | null; CDF: number | null; total: number | null };
   marginPct: { USD: number | null; CDF: number | null };
-  expenses: { USD: number; CDF: number; total: number };
+  expenses: { USD: number; CDF: number; total: number | null };
   stockValue: { USD: number; CDF: number };
-  receivables: number;
+  receivables: { USD: number; CDF: number; legacyUndenominated: number };
   topProducts: Array<{ productId: string; name: string; currency: string; qty: number; revenue: number }>;
   flopProducts: Array<{ productId: string; name: string; currency: string; qty: number; revenue: number }>;
   branches: Array<{ branchId: string; name: string; currency: string; revenue: number; count: number }>;
   sellers: Array<{ sellerName: string; currency: string; revenue: number; count: number; voided: number; refunded: number }>;
   caByPeriod: {
-    day: { USD: number; CDF: number; total: number };
-    week: { USD: number; CDF: number; total: number };
-    month: { USD: number; CDF: number; total: number };
-    year: { USD: number; CDF: number; total: number };
-    all: { USD: number; CDF: number; total: number };
+    day: { USD: number; CDF: number; total: number | null };
+    week: { USD: number; CDF: number; total: number | null };
+    month: { USD: number; CDF: number; total: number | null };
+    year: { USD: number; CDF: number; total: number | null };
+    all: { USD: number; CDF: number; total: number | null };
   };
   period: string;
 }
@@ -64,14 +65,12 @@ const PERIODS = [
   { value: "all", label: "Tout" },
 ] as const;
 
-const CURRENCY_LABEL: Record<string, string> = { USD: "USD", CDF: "CDF" };
-
 function money(minor: number, currency: string): string {
-  return new Intl.NumberFormat("fr-FR").format(minor) + " " + (CURRENCY_LABEL[currency] ?? currency);
+  return formatMinor(minor, currency as Currency);
 }
 
-function moneyPair(amount: { USD: number; CDF: number }): string {
-  return `${money(amount.USD, "USD")} · ${money(amount.CDF, "CDF")}`;
+function moneyPair(amount: { USD: number | null; CDF: number | null }): string {
+  return `USD ${amount.USD == null ? "n/a" : money(amount.USD, "USD")} · CDF ${amount.CDF == null ? "n/a" : money(amount.CDF, "CDF")}`;
 }
 
 export function ReportsPanel() {
@@ -161,10 +160,10 @@ export function ReportsPanel() {
 
           {/* Finance */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <Card title="Bénéfice brut & marge" subtitle="CA − coût des produits vendus. CA ≠ bénéfice." icon={TrendingUp}>
+            <Card title="Estimation du profit & marge" subtitle="CA net − coûts catalogue actuels; n/a si un coût manque. Ce n’est pas un historique certifié des coûts." icon={TrendingUp}>
               <div className="space-y-2">
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
-                  <span className="text-sm font-semibold">Bénéfice brut</span>
+                  <span className="text-sm font-semibold">Profit estimé</span>
                   <span className="text-right text-sm font-extrabold tabular-nums text-success">{moneyPair(r.grossProfit)}</span>
                 </div>
                 <div className="flex items-center justify-between gap-2 rounded-control bg-surface-inset p-3">
@@ -186,8 +185,8 @@ export function ReportsPanel() {
                   <span className="text-right text-sm font-extrabold tabular-nums">{moneyPair(r.stockValue)}</span>
                 </div>
                 <div className="flex items-center justify-between rounded-control bg-surface-inset p-3">
-                  <span className="text-sm font-semibold">Créances (devise non suivie)</span>
-                  <span className="text-lg font-extrabold tabular-nums text-warning">{money(r.receivables, "USD")}</span>
+                  <span className="text-sm font-semibold">Créances clients</span>
+                  <span className="text-right text-xs font-semibold text-warning">{moneyPair(r.receivables)}{r.receivables.legacyUndenominated > 0 ? ` · ancien solde sans devise : ${new Intl.NumberFormat("fr-FR").format(r.receivables.legacyUndenominated)} unités (non ventilé)` : ""}</span>
                 </div>
               </div>
             </Card>
@@ -195,7 +194,7 @@ export function ReportsPanel() {
 
           {/* Top / flop produits */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <Card title="Top produits" subtitle="Montants indiqués par devise, sans conversion entre USD et CDF." icon={ArrowUpRight}>
+            <Card title="Top produits" subtitle="Montants bruts avant remises; devises présentées séparément." icon={ArrowUpRight}>
               {r.topProducts.length === 0 ? (
                 <p className="py-2 text-sm text-muted-foreground">Aucune vente.</p>
               ) : (
@@ -209,7 +208,7 @@ export function ReportsPanel() {
                 </ul>
               )}
             </Card>
-            <Card title="Flop produits" subtitle="Montants par devise; les devises ne sont pas comparées entre elles." icon={ArrowDownRight}>
+            <Card title="Flop produits" subtitle="Montants bruts avant remises; devises présentées séparément." icon={ArrowDownRight}>
               {r.flopProducts.length === 0 ? (
                 <p className="py-2 text-sm text-muted-foreground">Aucune vente.</p>
               ) : (

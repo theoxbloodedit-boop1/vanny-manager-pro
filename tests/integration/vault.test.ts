@@ -59,12 +59,12 @@ async function verifyEmail(email: string) {
   expect(result.status).toBe(true);
 }
 
-const { APP_URL, ADMIN_URL } = urlsFor("vault");
+const { APP_URL, AUTH_URL } = urlsFor("vault");
 
 beforeAll(async () => {
   admin = await startPostgres("vault");
   process.env.DATABASE_URL = APP_URL; // tenant role (RLS-enforced)
-  process.env.AUTH_DATABASE_URL = ADMIN_URL; // owner role (Better Auth)
+  process.env.AUTH_DATABASE_URL = AUTH_URL; // restricted auth-runtime role
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   process.env.MAIL_TRANSPORT = "capture";

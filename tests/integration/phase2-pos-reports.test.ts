@@ -8,8 +8,10 @@ import { runOnboarding } from "../../src/server/onboarding";
 import { createBranch, grantBranchAccess, inviteMember, acceptInvitation } from "../../src/server/members";
 import { createProduct, updateProduct, listProducts } from "../../src/server/catalog";
 import { recordMovement } from "../../src/server/inventory";
-import { createSale, cancelSale, listSales } from "../../src/server/sales";
+import { createSale, cancelSale, listSales, salesTodayStats } from "../../src/server/sales";
+import { settleReceivable, listReceivablePayments } from "../../src/server/receivables";
 import { reportsOverview } from "../../src/server/reports";
+import { updateOrganizationTimezone } from "../../src/server/organization-settings";
 import { uuidv7 } from "../../src/lib/uuid";
 
 /**
@@ -29,7 +31,7 @@ import { uuidv7 } from "../../src/lib/uuid";
 
 const TEST_SECRET = "phase2-pos-reports-secret-not-for-production-0123456789";
 
-const { APP_URL, ADMIN_URL } = urlsFor("pos-reports");
+const { APP_URL, AUTH_URL } = urlsFor("pos-reports");
 
 let admin: Pool;
 
@@ -68,7 +70,7 @@ async function stockAt(branchId: string, productId: string): Promise<number> {
 /** CA brut en base pour une succursale (ventes completed, indépendant du BI). */
 async function rawRevenue(branchId: string): Promise<number> {
   const { rows } = await admin.query(
-    `SELECT coalesce(sum(total_minor), 0)::bigint AS rev
+    `SELECT coalesce(sum(total_minor - discount_minor), 0)::bigint AS rev
        FROM sales WHERE branch_id = $1 AND status = 'completed'`,
     [branchId],
   );
@@ -85,7 +87,7 @@ beforeAll(async () => {
   admin = await startPostgres("pos-reports");
   admin.on("error", () => {});
   process.env.DATABASE_URL = APP_URL;
-  process.env.AUTH_DATABASE_URL = ADMIN_URL;
+  process.env.AUTH_DATABASE_URL = AUTH_URL;
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   process.env.MAIL_TRANSPORT = "capture";
@@ -173,8 +175,26 @@ describe("Scénario 1 — scanner code-barres + vente classique (ticket/impriman
     expect(sale.totalMinor).toBe(4500); // 3 × 1500
     expect(sale.saleId).toBeTruthy();
 
+    // Vente simple en espèces : aucun client n'est obligatoire ni créé.
+    const anonymousSale = await createSale(alice.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "cash",
+      items: [{ productId: pId, name: "Colis de riz", qty: 1, unitPriceMinor: 1500 }],
+    });
+    expect(anonymousSale.duplicate).toBe(false);
+    expect(anonymousSale.customerId).toBeNull();
+
+    // Le crédit doit rester rattaché à un client pour suivre la créance.
+    await expect(createSale(alice.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "credit",
+      items: [{ productId: pId, name: "Colis de riz", qty: 1, unitPriceMinor: 1500 }],
+    })).rejects.toMatchObject({ status: 400 });
+
     // Le ticket (facture) est attaché à cette vente ; le stock a décru.
-    expect(await stockAt(brA, pId)).toBe(37); // 40 − 3
+    expect(await stockAt(brA, pId)).toBe(36); // 40 − (3 + 1)
     const saleRows = await listSales(alice.headers, new URLSearchParams({ branchId: brA }));
     expect(saleRows.some((s) => s.id === sale.saleId)).toBe(true);
   });
@@ -211,6 +231,16 @@ describe("Scénario 2 — vente rapide (remise + paiement + variante), sans équ
     expect(sale.discountMinor).toBe(300);
     expect(await stockAt(brA, pId)).toBe(23);
 
+    // Le propriétaire peut autoriser un prix négocié (journalisé côté serveur).
+    const negotiatedSale = await createSale(alice.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "cash",
+      customerName: "Prix négocié autorisé",
+      items: [{ productId: pId, name: "T-shirt", qty: 1, unitPriceMinor: 1900 }],
+    });
+    expect(negotiatedSale.totalMinor).toBe(1900);
+
     // Une remise supérieure au total est refusée (le montant payé reste ≥ 0).
     await expect(
       createSale(alice.headers, {
@@ -234,9 +264,28 @@ describe("Scénario 2 — vente rapide (remise + paiement + variante), sans équ
     });
     expect(creditSale.totalMinor).toBe(2000);
     const { rows } = await admin.query(
-      `SELECT credit_minor::bigint AS c FROM customers WHERE name = 'Client crédit'`,
+      `SELECT credit_usd_minor::bigint AS c FROM customers WHERE name = 'Client crédit'`,
     );
     expect(Number(rows[0].c)).toBe(1500); // 2000 − 500
+
+    const payment = { amountMinor: 700, paymentMethod: "transfer" as const, idempotencyKey: uuidv7() };
+    const first = await settleReceivable(alice.headers, creditSale.saleId, payment);
+    const retry = await settleReceivable(alice.headers, creditSale.saleId, payment);
+    expect(first.duplicate).toBe(false);
+    expect(retry).toMatchObject({ paymentId: first.paymentId, duplicate: true });
+    await expect(settleReceivable(alice.headers, creditSale.saleId, {
+      amountMinor: 801, paymentMethod: "transfer", idempotencyKey: uuidv7(),
+    })).rejects.toMatchObject({ status: 409, code: "OVERPAYMENT" });
+    expect((await listReceivablePayments(alice.headers, creditSale.saleId))).toHaveLength(1);
+    const balance = await admin.query(`SELECT credit_usd_minor::bigint AS c FROM customers WHERE name = 'Client crédit'`);
+    expect(Number(balance.rows[0].c)).toBe(800); // 1500 − 700; never mixed with CDF
+    const ledgerContext = await admin.query(`SELECT s.org_id, s.customer_id, s.currency FROM sales s WHERE s.id=$1`, [creditSale.saleId]);
+    const ledgerRow = ledgerContext.rows[0];
+    await expect(admin.query(`INSERT INTO receivable_payments (id, org_id, customer_id, sale_id, currency, amount_minor, payment_method, idempotency_key, received_by)
+      VALUES ($1,$2,$3,$4,$5,801,'transfer',$6,$7)`, [uuidv7(), ledgerRow.org_id, ledgerRow.customer_id, creditSale.saleId, ledgerRow.currency, uuidv7(), alice.user.id]))
+      .rejects.toThrow(/receivable overpayment/);
+    await expect(admin.query(`UPDATE receivable_payments SET amount_minor=1 WHERE id=$1`, [first.paymentId]))
+      .rejects.toThrow(/append-only/);
   });
 });
 
@@ -423,6 +472,36 @@ describe("Scénario 6 — isolation par succursale (RBAC)", () => {
     expect(ok.duplicate).toBe(false);
     expect(await stockAt(brA, pId)).toBe(49);
 
+    const sellerSales = await listSales(dave.headers, new URLSearchParams());
+    expect(sellerSales.every((row) => row.branchId === brA)).toBe(true);
+    await expect(listSales(dave.headers, new URLSearchParams({ branchId: brA2 })))
+      .rejects.toMatchObject({ status: 403 });
+
+    // Les exceptions monétaires ne sont pas accordées au vendeur par défaut.
+    await expect(createSale(dave.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "cash",
+      customerName: "Remise non autorisée",
+      discountMinor: 1,
+      items: [{ productId: pId, name: "Article isolé", qty: 1, unitPriceMinor: 300 }],
+    })).rejects.toMatchObject({ status: 403 });
+    await expect(createSale(dave.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "cash",
+      customerName: "Prix négocié non autorisé",
+      items: [{ productId: pId, name: "Article isolé", qty: 1, unitPriceMinor: 299 }],
+    })).rejects.toMatchObject({ status: 403 });
+    await expect(createSale(dave.headers, {
+      branchId: brA,
+      currency: "USD",
+      paymentMethod: "credit",
+      customerName: "Crédit non autorisé",
+      items: [{ productId: pId, name: "Article isolé", qty: 1, unitPriceMinor: 300 }],
+    })).rejects.toMatchObject({ status: 403 });
+    expect(await stockAt(brA, pId)).toBe(49); // échecs sans mouvement de stock
+
     // Dave n'a PAS accès à Lubumbashi → refus (403 NO_BRANCH_ACCESS), sans
     // aucune écriture ni aucune donnée modifiée.
     await expect(
@@ -438,11 +517,22 @@ describe("Scénario 6 — isolation par succursale (RBAC)", () => {
   });
 });
 
+describe("Fuseau horaire par organisation", () => {
+  it("valide et persiste les zones IANA via le réglage protégé", async () => {
+    await expect(updateOrganizationTimezone(alice.headers, { timezone: "not/a-zone" })).rejects.toThrow();
+    await updateOrganizationTimezone(alice.headers, { timezone: "Africa/Lubumbashi" });
+    const changed = await admin.query(`SELECT timezone FROM organizations WHERE slug='magasin-pro-pos'`);
+    expect(changed.rows[0].timezone).toBe("Africa/Lubumbashi");
+    await updateOrganizationTimezone(alice.headers, { timezone: "Africa/Kinshasa" });
+  });
+});
+
 describe("Scénario 7 — les statistiques /api/reports correspondent aux transactions", () => {
   it("CA, nombre de ventes et panier moyen == réalité en base (ventes completed)", async () => {
     const created = await createProduct(alice.headers, {
       name: "Produit stats",
       prices: { USD: 1000 },
+      costUsdMinor: 400,
     });
     const pId = created.id;
     await recordMovement(alice.headers, {
@@ -452,7 +542,7 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
       qty: 1000,
     });
 
-    // Deux ventes completed de 1000 et 2000 → CA 3000, panier 1500.
+    // Deux ventes completed brutes 1000 et 2000, moins 100 de remise → CA net 2900.
     await createSale(alice.headers, {
       branchId: brStats,
       currency: "USD",
@@ -465,6 +555,7 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
       currency: "USD",
       paymentMethod: "cash",
       customerName: "Stats deux",
+      discountMinor: 100,
       items: [{ productId: pId, name: "Produit stats", qty: 2, unitPriceMinor: 1000 }],
     });
 
@@ -478,7 +569,10 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
     });
     await cancelSale(alice.headers, toVoid.saleId);
 
-    // Le BI rapporte exactement la réalité des ventes completed.
+    // Modifier le coût catalogue après vente ne réécrit pas les snapshots historiques.
+    await updateProduct(alice.headers, pId, { costUsdMinor: 800 });
+
+    // Le BI rapporte exactement la réalité des ventes completed et son coût historique.
     const report = await reportsOverview(
       alice.headers,
       new URLSearchParams({ period: "all", branchId: brStats }),
@@ -495,8 +589,12 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
     // Panier moyen = CA / ventes.
     expect(report.avgBasket.total).toBe(Math.round(expectedRevenue / report.salesCount));
     // La vente annulée n'apparaît ni dans le CA ni dans le panier.
-    expect(report.revenue.total).toBe(3000);
+    expect(report.revenue.total).toBe(2900);
     expect(report.salesCount).toBeGreaterThanOrEqual(2);
+    expect(report.revenue.USD).toBe(2900); // ventes nettes de remises
+    expect(report.grossProfit.USD).toBe(1700); // coûts snapshots : 3 × 400, malgré le coût catalogue modifié à 800
+    const todayStats = await salesTodayStats(alice.headers, new URLSearchParams({ branchId: brStats }));
+    expect(todayStats).toEqual({ count: 2, totalByCurrency: { USD: 2900, CDF: 0 } });
 
     // Le filtre annuel comprend les transactions de l’année en cours.
     const yearReport = await reportsOverview(
@@ -505,5 +603,11 @@ describe("Scénario 7 — les statistiques /api/reports correspondent aux transa
     );
     expect(yearReport.revenue.USD).toBe(expectedRevenue);
     expect(yearReport.caByPeriod.year.USD).toBe(expectedRevenue);
+
+    const unknownCostProduct = await createProduct(alice.headers, { name: "Produit sans coût historique", prices: { USD: 500 } });
+    await recordMovement(alice.headers, { type: "purchase", branchId: brStats, productId: unknownCostProduct.id, qty: 1 });
+    await createSale(alice.headers, { branchId: brStats, currency: "USD", paymentMethod: "cash", customerName: "Aucun coût", items: [{ productId: unknownCostProduct.id, name: "Produit sans coût historique", qty: 1, unitPriceMinor: 500 }] });
+    const incompleteProfitReport = await reportsOverview(alice.headers, new URLSearchParams({ period: "all", branchId: brStats }));
+    expect(incompleteProfitReport.grossProfit.USD).toBeNull(); // bénéfice historique incomplet = non déclaré comme exact
   });
 });

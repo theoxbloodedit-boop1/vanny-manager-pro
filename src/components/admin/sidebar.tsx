@@ -3,6 +3,7 @@
 import {
   Banknote,
   CircleDollarSign,
+  Clock3,
   Boxes,
   LayoutDashboard,
   LogOut,
@@ -36,6 +37,7 @@ export type AdminSection =
   | "team"
   | "branches"
   | "branding"
+  | "settings"
   | "vault"
   | "expenses"
   | "suppliers"
@@ -73,6 +75,7 @@ const NAV: NavItem[] = [
   { id: "team", label: "Équipe", icon: Users, perm: ["members.invite", "members.manage"] },
   { id: "branches", label: "Succursales", icon: Store, perm: ["branches.manage"] },
   { id: "branding", label: "Identité", icon: Palette, perm: ["org.settings.manage"] },
+  { id: "settings", label: "Paramètres entreprise", icon: Clock3, perm: ["org.settings.manage"] },
 ];
 
 /** True if the user's permission set grants at least one required permission. */

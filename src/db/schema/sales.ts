@@ -48,7 +48,10 @@ export const customers = pgTable(
     phone: text("phone"),
     note: text("note"),
     /** Outstanding credit balance in minor units (cents / sous). */
+    /** Legacy undenominated balance retained for historical records only. */
     creditMinor: bigint("credit_minor", { mode: "number" }).notNull().default(0),
+    creditUsdMinor: bigint("credit_usd_minor", { mode: "number" }).notNull().default(0),
+    creditCdfMinor: bigint("credit_cdf_minor", { mode: "number" }).notNull().default(0),
     createdBy: text("created_by")
       .notNull()
       .references(() => users.id),
@@ -142,6 +145,9 @@ export const salesItems = pgTable(
     name: text("name").notNull(),
     qty: integer("qty").notNull(),
     unitPriceMinor: bigint("unit_price_minor", { mode: "number" }).notNull(),
+    /** Nullable for legacy rows or products without a configured cost at sale time. */
+    unitCostMinor: bigint("unit_cost_minor", { mode: "number" }),
+    costCurrency: text("cost_currency"),
     totalMinor: bigint("total_minor", { mode: "number" }).notNull(),
   },
   (t) => [

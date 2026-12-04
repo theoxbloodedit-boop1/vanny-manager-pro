@@ -53,6 +53,7 @@ import { buildInvoicePdf, shareInvoicePdf, type InvoiceData } from "@/lib/invoic
 import { readApiResponse } from "@/lib/api-response";
 import { removeSyncedSale } from "@/lib/sales-queue";
 import { findBarcodeMatch } from "@/lib/barcode-match";
+import { formatMinor } from "@/lib/money";
 
 interface Branch {
   id: string;
@@ -90,6 +91,7 @@ interface Sale {
   customerId: string | null;
   sellerName: string | null;
   totalMinor: string;
+  discountMinor: number;
   currency: string;
   paymentMethod: string;
   status: string;
@@ -114,7 +116,7 @@ interface PendingSale {
   discountMinor?: number;
   promotionId?: string | undefined;
   customerId?: string | undefined;
-  customerName: string;
+  customerName?: string | undefined;
   customerPhone?: string | undefined;
   items: Array<Omit<SaleItem, "cartKey">>;
 }
@@ -207,9 +209,8 @@ export default function SalesPage() {
   const [sendingInvoice, setSendingInvoice] = useState(false);
   const [actionError, setActionError] = useState<string>("");
 
-  const formatAmountIn = (minor: number, unit: string) =>
-    new Intl.NumberFormat("fr-FR").format(minor) + " " + unit;
-  const formatAmount = (minor: number) => formatAmountIn(minor, currency);
+  // All monetary values are minor units: USD uses cents; CDF has no sub-unit.
+  const formatAmount = (minor: number) => formatMinor(minor, currency);
 
   // Synchronise la queue hors-ligne au rebond de la connexion (dans un callback
   // d'evenement, pas dans le corps de l'effect, pour eviter les renders en cascade).
@@ -269,6 +270,7 @@ export default function SalesPage() {
     authenticated?: boolean;
     user?: { name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
     role?: string | null;
+    permissions?: string[];
   }>({
     queryKey: ["me"],
     queryFn: () => getJson("/api/me"),
@@ -277,6 +279,8 @@ export default function SalesPage() {
     me.data && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
   );
   const approvalBlocked = Boolean(me.data?.authenticated && !canUseProtectedOperations);
+  const canApplyManualDiscount = me.data?.permissions?.includes("sales.discount") ?? false;
+  const canSellOnCredit = me.data?.permissions?.includes("sales.credit") ?? false;
   const sellerName = me.data?.user?.name ?? "Vendeur";
   const branches = useQuery<Branch[]>({
     queryKey: ["branches"],
@@ -459,7 +463,11 @@ export default function SalesPage() {
       if (!canUseProtectedOperations) throw new Error("Votre compte doit être vérifié par l’équipe VANNY avant de créer une vente.");
       if (!branchId) throw new Error("Choisissez une succursale.");
       if (cart.length === 0) throw new Error("Ajoutez au moins un article.");
-      if (!customerName) throw new Error("Saisissez le nom du client.");
+      if (paymentMethod === "credit" && !canSellOnCredit) throw new Error("Seul le propriétaire peut autoriser une vente à crédit.");
+      if (!promotionId && discountMinor > 0 && !canApplyManualDiscount) throw new Error("Seul le propriétaire peut autoriser une remise manuelle.");
+      if (paymentMethod === "credit" && !customerId && !customerName.trim()) {
+        throw new Error("Un client est nécessaire pour une vente à crédit.");
+      }
       const saleDetails = {
         branchId,
         currency,
@@ -467,7 +475,7 @@ export default function SalesPage() {
         discountMinor,
         promotionId: promotionId || undefined,
         customerId: customerId ?? undefined,
-        customerName,
+        customerName: customerName.trim() || undefined,
         customerPhone: customerPhone || undefined,
         items: cart.map(({ productId, variantId, name, qty, unitPriceMinor }) => ({ productId, ...(variantId ? { variantId } : {}), name, qty, unitPriceMinor })),
       };
@@ -887,7 +895,7 @@ export default function SalesPage() {
                 <Field label="Moyen de paiement">
                   <Select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)}>
                     {PAYMENT_METHODS.map((m) => (
-                      <option key={m.value} value={m.value}>{m.label}</option>
+                      <option key={m.value} value={m.value} disabled={m.value === "credit" && !canSellOnCredit}>{m.label}{m.value === "credit" && !canSellOnCredit ? " · propriétaire uniquement" : ""}</option>
                     ))}
                   </Select>
                 </Field>
@@ -898,24 +906,30 @@ export default function SalesPage() {
                       {promotions.data?.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.kind === "percent" ? `${p.value}%` : `${p.value} ${p.currency}`}</option>)}
                     </Select>
                   </Field>
-                  <Field
-                    label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
-                    hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
-                  >
-                    <Input
-                      type="number"
-                      min={0}
-                      value={promotionId ? String(discountMinor) : discountInput}
-                      onChange={(e) => setDiscountInput(e.target.value)}
-                      disabled={Boolean(promotionId)}
-                      placeholder="0"
-                    />
-                  </Field>
+                  {canApplyManualDiscount ? (
+                    <Field
+                      label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
+                      hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
+                    >
+                      <Input
+                        type="number"
+                        min={0}
+                        value={promotionId ? String(discountMinor) : discountInput}
+                        onChange={(e) => setDiscountInput(e.target.value)}
+                        disabled={Boolean(promotionId)}
+                        placeholder="0"
+                      />
+                    </Field>
+                  ) : promotionId ? (
+                    <p className="text-sm text-muted-foreground">Remise issue d’une promotion approuvée : {formatAmount(discountMinor)}. Montant payé : {formatAmount(paidMinor)}.</p>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">Les remises manuelles et prix négociés sont réservés au propriétaire.</p>
+                  )}
                 </>}
                 <Button
                   className="w-full"
                   loading={saveSaleMut.isPending}
-                  disabled={!canUseProtectedOperations || cart.length === 0 || !branchId || !customerName}
+                  disabled={!canUseProtectedOperations || cart.length === 0 || !branchId || (paymentMethod === "credit" && (!canSellOnCredit || (!customerId && !customerName.trim())))}
                   onClick={() => saveSaleMut.mutate()}
                 >
                   <Check className="size-4" /> Enregistrer la vente
@@ -1015,7 +1029,7 @@ export default function SalesPage() {
                               </Button>
                             </>
                           )}
-                          <span className="text-sm font-bold tabular-nums">{formatAmountIn(Number(s.totalMinor), s.currency)}</span>
+                          <span className="text-sm font-bold tabular-nums">{formatMinor(Number(s.totalMinor) - Number(s.discountMinor), s.currency as Currency)}</span>
                         </div>
                       </li>
                     ))}

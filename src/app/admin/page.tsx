@@ -51,6 +51,7 @@ import {
 } from "@/themes/themes";
 import { useBranding } from "@/lib/use-branding";
 import { CatalogPanel } from "@/components/catalog-panel";
+import { formatMinor, type Currency } from "@/lib/money";
 import { VariantsPanel } from "@/components/variants-panel";
 import { PromotionsPanel } from "@/components/promotions-panel";
 import { CashPanel } from "@/components/cash-panel";
@@ -60,6 +61,7 @@ import { CategoryManager } from "@/components/category-manager";
 import { BrandingPanel } from "@/components/branding-panel";
 import { VaultPanel } from "@/components/vault-panel";
 import { ReportsPanel } from "@/components/reports-panel";
+import { OrganizationTimezonePanel } from "@/components/organization-timezone-panel";
 import {
   ExpensePanel,
   SupplierPanel,
@@ -103,6 +105,7 @@ interface Me {
     slug: string;
     businessSector: string;
     baseCurrency: string;
+    timezone?: string | null;
     themeId: string | null;
     brandName: string | null;
     logoUrl: string | null;
@@ -145,19 +148,16 @@ interface SaleRow {
   branchId: string;
   sellerName: string | null;
   totalMinor: number;
+  discountMinor: number;
   currency: string;
   paymentMethod: string;
   status: string;
   createdAt: string;
 }
 
-/** Format a minor-unit amount (e.g. 12500 → "125,00 USD"). */
+/** Format integer minor units with each currency's actual exponent. */
 function formatMoney(minor: number, currency: string): string {
-  return new Intl.NumberFormat("fr-FR", {
-    style: "currency",
-    currency,
-    maximumFractionDigits: 2,
-  }).format(minor / 100);
+  return formatMinor(minor, currency as Currency);
 }
 
 /** Format a timestamp as a short locale time (HH:MM). */
@@ -249,7 +249,7 @@ export default function AdminPage() {
   // Owner CRM: today's sales aggregate + list.
   const salesToday = useQuery({
     queryKey: ["sales-today"],
-    queryFn: () => get<{ count: number; totalMinor: number }>("/api/sales?stats=today"),
+    queryFn: () => get<{ count: number; totalByCurrency: { USD: number; CDF: number } }>("/api/sales?stats=today"),
     enabled: !!me.data?.organization,
   });
   const salesTodayList = useQuery({
@@ -456,10 +456,10 @@ export default function AdminPage() {
                     </p>
                   </div>
                   <div className="col-span-2 rounded-control bg-surface-inset p-3">
-                    <p className="text-xs text-muted-foreground">Montant total vendu</p>
-                    <p className="mt-1 text-2xl font-extrabold tabular-nums">
+                    <p className="text-xs text-muted-foreground">Ventes encaissables du jour — devises séparées</p>
+                    <p className="mt-1 text-base font-extrabold tabular-nums sm:text-xl">
                       {salesToday.data
-                        ? formatMoney(salesToday.data.totalMinor, org.baseCurrency)
+                        ? `USD ${formatMoney(salesToday.data.totalByCurrency.USD, "USD")} · CDF ${formatMoney(salesToday.data.totalByCurrency.CDF, "CDF")}`
                         : "—"}
                     </p>
                   </div>
@@ -484,7 +484,7 @@ export default function AdminPage() {
                           {s.sellerName || "Vendeur"} · {formatTime(s.createdAt)}
                         </span>
                         <span className="tabular-nums font-semibold">
-                          {formatMoney(s.totalMinor, s.currency)}
+                          {formatMoney(s.totalMinor - s.discountMinor, s.currency)}
                         </span>
                       </li>
                     ))}
@@ -1009,6 +1009,13 @@ export default function AdminPage() {
               )}
             </div>
           )}
+
+          {section === "settings" && me.data.organization ? (
+            <div className="space-y-5">
+              <div><h1 className="text-lg font-extrabold tracking-tight">Paramètres entreprise</h1><p className="text-sm text-muted-foreground">Réglages de calendrier appliqués aux rapports de toute l’organisation.</p></div>
+              <OrganizationTimezonePanel timezone={me.data.organization.timezone ?? "Africa/Kinshasa"} />
+            </div>
+          ) : null}
 
           {/* ---- VAULT (COFFRE-FORT) ---- */}
           {section === "vault" && (

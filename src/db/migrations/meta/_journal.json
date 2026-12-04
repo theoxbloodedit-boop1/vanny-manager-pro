@@ -120,6 +120,20 @@
       "when": 1795724007000,
       "tag": "0017_vault_savings_goals",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795724008000,
+      "tag": "0018_receivables_cost_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795724009000,
+      "tag": "0019_force_tenant_rls",
+      "breakpoints": true
     }
   ]
 }

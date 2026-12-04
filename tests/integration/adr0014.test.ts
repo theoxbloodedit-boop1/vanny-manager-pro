@@ -41,7 +41,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 
 let admin: Pool;
-const { APP_URL, ADMIN_URL } = urlsFor("approvals");
+const { APP_URL, AUTH_URL } = urlsFor("approvals");
 
 /** Sign up like a browser (session cookie = signed token). */
 async function signup(name: string, email: string) {
@@ -103,7 +103,7 @@ function scriptEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    AUTH_DATABASE_URL: ADMIN_URL,
+    AUTH_DATABASE_URL: AUTH_URL,
     DATABASE_URL: APP_URL,
     BETTER_AUTH_SECRET: TEST_SECRET,
     OPERATOR_TOKEN: undefined,
@@ -166,7 +166,7 @@ function operatorTokenEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    AUTH_DATABASE_URL: ADMIN_URL,
+    AUTH_DATABASE_URL: AUTH_URL,
     DATABASE_URL: APP_URL,
     BETTER_AUTH_SECRET: TEST_SECRET,
     BETTER_AUTH_URL: "http://localhost:3000",
@@ -204,7 +204,7 @@ beforeAll(async () => {
   // this is a teardown artifact, not a test failure.
   admin.on("error", () => {});
   process.env.DATABASE_URL = APP_URL; // tenant role (RLS-enforced)
-  process.env.AUTH_DATABASE_URL = ADMIN_URL; // owner role (Better Auth)
+  process.env.AUTH_DATABASE_URL = AUTH_URL; // restricted auth-runtime role
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   // ADR-0014: email delivery DISABLED (no Resend key present, transport "none").
