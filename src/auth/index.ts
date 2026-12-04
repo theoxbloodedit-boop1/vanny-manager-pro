@@ -18,6 +18,32 @@ import { branchAccess, branches, organizations } from "../db/schema/org";
 import { getAuthDb } from "./db";
 
 /**
+ * Audit F1 — organization-creation gate.
+ *
+ * The organization plugin exposes `POST /api/auth/organization/create`
+ * directly. Without this gate any signed-in account — including an INERT
+ * phone sign-up awaiting operator approval (ADR-0016) or an unverified email
+ * account — could create an organization through that raw endpoint, become
+ * its `owner`, and (owners being exempt from the approval-contingency check in
+ * `authorize()`) use the whole product without ever being approved.
+ *
+ * Same rule as the onboarding gate (`runOnboarding`): email VERIFIED or
+ * MANUALLY APPROVED. Read from the database, not from the session object, so
+ * a revocation applies immediately. Fails closed on a missing user row.
+ * `runOnboarding` goes through this hook too (it calls
+ * `auth.api.createOrganization`), so the two paths cannot diverge.
+ */
+export async function canUserCreateOrganization(userId: string): Promise<boolean> {
+  const rows = await getAuthDb()
+    .select({ emailVerified: users.emailVerified, manuallyApproved: users.manuallyApproved })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  const u = rows[0];
+  return !!u && (u.emailVerified || u.manuallyApproved);
+}
+
+/**
  * Better Auth instance (ADR-0002, ADR-0012).
  *
  * - Identity: email + password, sessions.
@@ -82,6 +108,9 @@ export function createAuth() {
     plugins: [
       organization({
         creatorRole: "owner",
+        // Audit F1: the raw /organization/create endpoint obeys the same
+        // verified-or-approved rule as onboarding (see above).
+        allowUserToCreateOrganization: (user) => canUserCreateOrganization(user.id),
         ac: orgAccessControl,
         roles: orgRoles,
         organizationLimit: 5,

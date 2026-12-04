@@ -4,6 +4,28 @@ All notable changes to VANNY MANAGER PRO are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 the phase system in `docs/ROADMAP.md`.
 
+## [Security] — Audit F1: organization creation without approval (2026-12-04)
+
+### Security
+- **`POST /api/auth/organization/create` (Better Auth raw endpoint) now requires
+  email VERIFIED or MANUALLY APPROVED**, the same rule as `/api/onboarding`
+  (`allowUserToCreateOrganization` → `canUserCreateOrganization`, read from the
+  database so a revocation applies immediately). Previously an inert phone
+  sign-up or an unverified email account could create an organization there,
+  become its owner and use the product without ever being approved.
+
+### Compatibility
+- Legitimate journeys are unchanged: verified email → onboarding; phone sign-up
+  → operator approval → onboarding; verified users keep the raw endpoint
+  (multi-activity, `organizationLimit: 5` unchanged).
+- The owner exemption in `authorize()` is deliberately kept so that owners
+  created before the server-side gates are not locked out by the deploy.
+  Review them with `docs/runbooks/f1-unapproved-owners.md`.
+
+### Tests
+- `tests/integration/org-creation-gate.test.ts` (7, real PostgreSQL, real HTTP
+  handler, suite `org-gate`). Mutation-checked: removing the gate fails 5/7.
+
 ## [Security] — Audit F2: stored XSS via SVG images (2026-12-04)
 
 ### Security
