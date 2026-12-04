@@ -105,6 +105,12 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
   await pg.createDatabase("vanny_integ");
 
   const admin = new Pool({ connectionString: adminUrl, max: 4 });
+  // Server shutdown in stopPostgres() sends FATAL 57P01 ("terminating
+  // connection due to administrator command") to clients that are still
+  // closing. Without a listener, pg re-emits it as an unhandled 'error' and
+  // Vitest fails the whole run although every test passed (flaky CI on main).
+  // Some suites added this per-file; doing it here covers all of them.
+  admin.on("error", () => {});
 
   // 1. Apply the real generated migrations, as the schema owner.
   const files = readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith(".sql")).sort();
