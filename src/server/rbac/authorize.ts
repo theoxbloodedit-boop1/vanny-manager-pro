@@ -71,7 +71,14 @@ export async function resolveRole(
  * blocked here — immediately, for an already-active session — WITHOUT removing
  * the membership or the session (those remain separate, deliberate actions).
  *
- * Owners are exempt: their seat came from onboarding, not from an approval.
+ * Owners are exempt: their seat came from organization creation, not from an
+ * approval. Organization creation is itself gated on verified-or-approved —
+ * both `/api/onboarding` and the raw Better Auth `/organization/create`
+ * endpoint (audit F1, `canUserCreateOrganization` in src/auth/index.ts).
+ * The exemption is deliberately KEPT: owners created before those gates
+ * existed (client-only gate, email delivery disabled by default) may be
+ * neither verified nor approved, and must not be locked out by a deploy.
+ * Review them first (see docs/runbooks/f1-unapproved-owners.md).
  */
 async function ensureApprovalInEffect(db: TenantDb, userId: string): Promise<void> {
   const rows = await db

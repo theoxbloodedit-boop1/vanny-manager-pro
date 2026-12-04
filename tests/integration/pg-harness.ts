@@ -34,7 +34,8 @@ export type SuiteName =
   | "vault"
   | "pos-reports"
   | "customer-access"
-  | "images";
+  | "images"
+  | "org-gate";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -48,6 +49,7 @@ const PORTS: Record<string, number> = {
   "pos-reports": 55441,
   "customer-access": 55442,
   images: 55443,
+  "org-gate": 55444,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -61,6 +63,7 @@ const DATA_DIRS: Record<string, string> = {
   "pos-reports": "/tmp/vanny-pg-pos-reports",
   "customer-access": "/tmp/vanny-pg-customer-access",
   images: "/tmp/vanny-pg-images",
+  "org-gate": "/tmp/vanny-pg-org-gate",
 };
 
 export interface HarnessUrls {
