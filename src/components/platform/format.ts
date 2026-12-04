@@ -31,9 +31,13 @@ export function num(n: number): string {
   return new Intl.NumberFormat("fr-FR").format(n);
 }
 
+/** Replace normal spaces with non-breaking ones. */
+const nb = (s: string) => s.replace(/ /g, "\u00a0");
+
 export function date(iso: string | null | undefined): string {
   if (!iso) return "—";
-  return new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(iso));
+  // Non-breaking spaces: a date never wraps over two lines in a table cell.
+  return nb(new Intl.DateTimeFormat("fr-FR", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(iso)));
 }
 
 export function dateTime(iso: string | null | undefined): string {
@@ -99,6 +103,8 @@ export const NOTE_META: Record<string, { label: string; emoji: string }> = {
   whatsapp: { label: "WhatsApp", emoji: "💬" },
   visit: { label: "Visite", emoji: "🏪" },
   task: { label: "Tâche", emoji: "✅" },
+  sanction: { label: "Accès", emoji: "🛡️" },
+  adjustment: { label: "Ajustement", emoji: "🗓️" },
 };
 
 export const PAYMENT_METHOD_OPTIONS = [

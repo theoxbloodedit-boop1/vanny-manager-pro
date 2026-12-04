@@ -3,8 +3,14 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  Ban,
   Building2,
   CalendarClock,
+  CalendarRange,
+  Eye,
+  ShieldAlert,
+  ShieldCheck,
+  Undo2,
   Check,
   CreditCard,
   Mail,
@@ -31,10 +37,16 @@ import {
   STATUS_META,
   whatsappLink,
 } from "./format";
-import { NoteForm, PaymentForm, SubscriptionForm, TrialForm } from "./forms";
+import { AccessForm, NoteForm, PaymentForm, PeriodForm, ReverseForm, SubscriptionForm, TrialForm } from "./forms";
 import { Bars, Btn, ErrorNote, Pill } from "./kit";
 
-type Tab = "overview" | "billing" | "followup" | "team";
+type Tab = "overview" | "billing" | "access" | "followup" | "team";
+
+const ACCESS_META = {
+  active: { label: "Accès normal", tone: "green" as const, icon: ShieldCheck },
+  read_only: { label: "Lecture seule", tone: "amber" as const, icon: Eye },
+  suspended: { label: "Suspendu", tone: "red" as const, icon: Ban },
+};
 
 export function ClientDrawer({
   orgId,
@@ -48,7 +60,8 @@ export function ClientDrawer({
   onChanged: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("overview");
-  const [action, setAction] = useState<null | "payment" | "trial" | "subscription">(null);
+  const [action, setAction] = useState<null | "payment" | "trial" | "subscription" | "period">(null);
+  const [reversing, setReversing] = useState<string | null>(null);
   const q = useQuery({
     queryKey: ["crm-client", orgId],
     queryFn: () => getJson<CrmClientDetail>(`/api/platform/crm/clients/${orgId}`),
@@ -62,6 +75,7 @@ export function ClientDrawer({
 
   async function refresh() {
     setAction(null);
+    setReversing(null);
     await q.refetch();
     onChanged();
   }
@@ -71,6 +85,8 @@ export function ClientDrawer({
   const s = c?.subscription;
   const st = s ? STATUS_META[s.effectiveStatus] : null;
   const wa = whatsappLink(c?.owner?.phone);
+  const acc = c?.access;
+  const accMeta = acc ? ACCESS_META[acc.level] : null;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/30 backdrop-blur-[1px]" onClick={onClose}>
@@ -92,6 +108,12 @@ export function ClientDrawer({
                 <h2 className="truncate text-lg font-extrabold text-slate-900">{c?.name ?? "Chargement…"}</h2>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
                   {st && <Pill tone={st.tone}>{st.label}</Pill>}
+                  {acc && accMeta && acc.level !== "active" && (
+                    <Pill tone={accMeta.tone}>
+                      {accMeta.label}
+                      {acc.source === "billing" ? " (auto)" : ""}
+                    </Pill>
+                  )}
                   {c && <Pill tone={HEALTH_META[c.health].tone}>Usage : {HEALTH_META[c.health].label.toLowerCase()}</Pill>}
                   {c && <span>{sectorLabel(c.sector)} · client depuis le {date(c.createdAt)}</span>}
                 </div>
@@ -126,6 +148,7 @@ export function ClientDrawer({
               [
                 ["overview", "Aperçu"],
                 ["billing", "Abonnement & paiements"],
+                ["access", "Accès & sanctions"],
                 ["followup", `Suivi${d?.notes.length ? ` (${d.notes.length})` : ""}`],
                 ["team", "Équipe"],
               ] as [Tab, string][]
@@ -229,8 +252,11 @@ export function ClientDrawer({
                         <CalendarClock className="size-4" /> Prolonger l’essai
                       </Btn>
                     )}
+                    <Btn variant="outline" onClick={() => setAction(action === "period" ? null : "period")}>
+                      <CalendarRange className="size-4" /> Décaler l’échéance
+                    </Btn>
                     <Btn variant="ghost" onClick={() => setAction(action === "subscription" ? null : "subscription")}>
-                      Changer plan / statut
+                      Changer plan / prix / statut
                     </Btn>
                   </div>
                   {action && (
@@ -241,6 +267,8 @@ export function ClientDrawer({
                         <PaymentForm client={c} onDone={refresh} />
                       ) : action === "trial" ? (
                         <TrialForm client={c} onDone={refresh} />
+                      ) : action === "period" ? (
+                        <PeriodForm client={c} onDone={refresh} />
                       ) : (
                         <SubscriptionForm client={c} catalog={catalog} onDone={refresh} />
                       )}
@@ -255,14 +283,39 @@ export function ClientDrawer({
                 ) : (
                   <ul className="divide-y divide-slate-100">
                     {d.payments.map((p) => (
-                      <li key={p.id} className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
-                        <div>
-                          <p className="font-semibold text-slate-800">{money(p.amountMinor, p.currency)} · {p.methodLabel}</p>
-                          <p className="text-xs text-slate-500">
-                            {date(p.paidAt)} · {p.months} mois{p.reference ? ` · réf. ${p.reference}` : ""}{p.note ? ` · ${p.note}` : ""}
-                          </p>
+                      <li key={p.id} className="px-4 py-3 text-sm">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className={`font-semibold ${p.reversed ? "text-slate-400 line-through" : p.reversalOf ? "text-red-700" : "text-slate-800"}`}>
+                              {p.reversalOf ? "Annulation · " : ""}
+                              {money(p.amountMinor, p.currency)} · {p.methodLabel}
+                            </p>
+                            <p className="text-xs text-slate-500">
+                              {date(p.paidAt)}
+                              {p.reversalOf ? "" : ` · ${p.months} mois`}
+                              {p.reference && !p.reversalOf ? ` · réf. ${p.reference}` : ""}
+                              {p.note ? ` · ${p.note}` : ""}
+                              {p.reversed ? " · annulé" : ""}
+                            </p>
+                          </div>
+                          {p.reversalOf ? (
+                            <Undo2 className="size-4 shrink-0 text-red-500" aria-label="Annulation" />
+                          ) : p.reversed ? (
+                            <X className="size-4 shrink-0 text-slate-400" aria-label="Annulé" />
+                          ) : (
+                            <span className="flex shrink-0 items-center gap-2">
+                              <Check className="size-4 text-emerald-600" aria-hidden />
+                              <button
+                                type="button"
+                                onClick={() => setReversing(reversing === p.id ? null : p.id)}
+                                className="text-xs font-semibold text-red-600 hover:underline"
+                              >
+                                Annuler
+                              </button>
+                            </span>
+                          )}
                         </div>
-                        <Check className="size-4 text-emerald-600" aria-hidden />
+                        {reversing === p.id && <ReverseForm payment={p} onDone={refresh} onCancel={() => setReversing(null)} />}
                       </li>
                     ))}
                   </ul>
@@ -278,6 +331,71 @@ export function ClientDrawer({
                     </li>
                   ))}
                   {d.billing.length === 0 && <li className="px-4 py-6 text-center text-sm text-slate-500">Aucun événement.</li>}
+                </ul>
+              </section>
+            </>
+          )}
+
+          {d && c && acc && accMeta && tab === "access" && (
+            <>
+              <section
+                className={`rounded-xl border p-4 ${
+                  acc.level === "suspended" ? "border-red-200 bg-red-50" : acc.level === "read_only" ? "border-amber-200 bg-amber-50" : "border-slate-200 bg-white"
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <accMeta.icon
+                    className={`mt-0.5 size-6 shrink-0 ${acc.level === "suspended" ? "text-red-600" : acc.level === "read_only" ? "text-amber-600" : "text-emerald-600"}`}
+                    aria-hidden
+                  />
+                  <div className="min-w-0 text-sm">
+                    <p className="text-base font-extrabold text-slate-900">{accMeta.label}</p>
+                    <p className="mt-0.5 text-slate-700">
+                      {acc.level === "active"
+                        ? "Le client utilise l’application normalement."
+                        : acc.source === "billing"
+                          ? "Lecture seule automatique : l’échéance est dépassée et le délai de grâce est écoulé. Elle sera levée dès que vous enregistrez un paiement ou décalez l’échéance."
+                          : acc.level === "read_only"
+                            ? "Lecture seule décidée par la plateforme."
+                            : "Suspension décidée par la plateforme : plus aucun accès."}
+                    </p>
+                    {acc.level === "active" && acc.daysToLock !== null && acc.daysToLock >= 0 && acc.lockAt && (
+                      <p className="mt-1 flex items-center gap-1.5 font-semibold text-amber-700">
+                        <ShieldAlert className="size-4" aria-hidden />
+                        Lecture seule automatique le {date(acc.lockAt)} (dans {acc.daysToLock} j) sans paiement.
+                      </p>
+                    )}
+                    {acc.note && acc.level !== "active" && (
+                      <p className="mt-2 rounded-lg bg-white/70 px-3 py-2 text-xs text-slate-700">
+                        Message affiché au client : « {acc.note} »
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </section>
+              <section className="rounded-xl border border-slate-200 bg-white p-4">
+                <h3 className="mb-3 text-sm font-bold text-slate-800">Changer l’accès</h3>
+                {d.capabilities.access ? (
+                  <AccessForm key={`${acc.manual}-${acc.note ?? ""}`} client={c} onDone={refresh} />
+                ) : (
+                  <ErrorNote text="Les sanctions seront disponibles après l’application de la migration 0021 sur la base." />
+                )}
+              </section>
+              <section className="rounded-xl border border-slate-200 bg-white">
+                <h3 className="border-b border-slate-100 px-4 py-3 text-sm font-bold text-slate-800">Historique des sanctions</h3>
+                <ul className="divide-y divide-slate-100">
+                  {d.notes
+                    .filter((n) => n.kind === "sanction")
+                    .map((n) => (
+                      <li key={n.id} className="px-4 py-3 text-sm">
+                        <p className="font-semibold whitespace-pre-wrap text-slate-800">{n.body}</p>
+                        <p className="text-xs text-slate-500">
+                          {dateTime(n.createdAt)}
+                          {n.operatorName ? ` · ${n.operatorName}` : ""}
+                        </p>
+                      </li>
+                    ))}
+                  {!d.notes.some((n) => n.kind === "sanction") && <li className="px-4 py-6 text-center text-sm text-slate-500">Aucune sanction.</li>}
                 </ul>
               </section>
             </>

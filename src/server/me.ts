@@ -7,6 +7,7 @@ import { ApiError } from "./errors";
 import { takeCapturedMails } from "./email";
 import { isVirtualEmail } from "./phone";
 import { parseRoleList, ROLE_PERMISSIONS } from "./rbac/permissions";
+import { accessInfoFor, type AccessInfo } from "./access";
 
 /**
  * Current-user profile (ROADMAP 1.6) — everything the shell UI needs:
@@ -45,6 +46,9 @@ export interface Me {
   /** ADR-0022: effective business permissions (union over all roles) — the
    *  UI uses this to gate panels (e.g. vault) instead of role comparisons. */
   permissions?: string[];
+  /** F5: access state of the active org (sanction / expired subscription)
+   *  and the banner to show. Absent when unknown. */
+  access?: AccessInfo | null;
   /** ADR-0022: ALL organizations the user belongs to (for the multi-activity
    *  selector — one account, several businesses, one place to manage all). */
   organizations?: Array<{
@@ -157,6 +161,10 @@ export async function getMe(headers: Headers): Promise<Me> {
     for (const permission of ROLE_PERMISSIONS[role]) permissions.add(permission);
   }
   me.permissions = [...permissions];
+  me.access = await accessInfoFor(authDb, orgId, {
+    manager: roles.some((r) => r === "owner" || r === "admin"),
+    timezone: org.timezone ?? null,
+  });
 
   me.organizations = orgRows.map((row) => ({
     id: row.id,

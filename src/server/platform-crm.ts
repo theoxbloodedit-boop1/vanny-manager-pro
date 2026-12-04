@@ -21,8 +21,10 @@
  * grant is missing (42501), the console keeps working and reports which
  * capability is unavailable instead of failing with a 500.
  *
- * Subscription STATUSES are informative here: they are not enforced on the
- * tenant app (audit finding F5 — separate, deliberate change).
+ * ACCESS CONTROL (F5): sanctions (manual read-only / suspension) and the
+ * automatic read-only after the grace period are enforced on the tenant app
+ * by src/server/access.ts. Every billing change here re-syncs
+ * `organizations.billing_lock_at` (syncBillingLocks).
  */
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as z from "zod";
@@ -41,21 +43,30 @@ import { toMinor, type Currency } from "../lib/money";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { isVirtualEmail } from "./phone";
-import { auditAccess, getPlanDef, PLATFORM_PLANS, requirePlatformAdmin } from "./platform";
+import { auditAccess, requirePlatformAdmin } from "./platform";
+import { getPlanDef } from "./plans";
+import {
+  ACCESS_LEVELS,
+  resolveAccess,
+  syncBillingLocks,
+  type AccessLevel,
+  type AccessSource,
+} from "./access";
+import {
+  crmSettingsSchema,
+  planCatalog,
+  planFor,
+  readCrmSettings,
+  SETTINGS_KEY,
+  type CrmSettings,
+} from "./platform-settings";
+import { platformSettings } from "../db/schema/platform";
 
 /* ------------------------------------------------------------------ *
  * Configuration
  * ------------------------------------------------------------------ */
 
 const DAY_MS = 86_400_000;
-/** Plan granted during the free trial (full features, so the client sees the value). */
-export const TRIAL_PLAN = "pro";
-
-/** Free-trial length in days — env PLATFORM_TRIAL_DAYS (1..365), default 30. */
-export function trialDays(): number {
-  const n = Number.parseInt(process.env.PLATFORM_TRIAL_DAYS ?? "", 10);
-  return Number.isInteger(n) && n >= 1 && n <= 365 ? n : 30;
-}
 
 /** IANA zone used to bucket daily series. Validated; passed as a SQL parameter. */
 function reportingTimezone(): string {
@@ -85,6 +96,8 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
 };
 
 export const NOTE_KINDS = ["note", "call", "whatsapp", "visit", "task"] as const;
+/** System-written timeline entries (not creatable from the note form). */
+export const SYSTEM_NOTE_KINDS = ["sanction", "adjustment"] as const;
 export type NoteKind = (typeof NOTE_KINDS)[number];
 
 /* ------------------------------------------------------------------ *
@@ -113,6 +126,13 @@ const CRM_TABLES_MISSING =
 
 function migrationRequired(): ApiError {
   return new ApiError(503, "MIGRATION_REQUIRED", CRM_TABLES_MISSING);
+}
+
+const ACCESS_MISSING =
+  "Sanctions et réglages indisponibles : la migration 0021 (crm_access_control) n’est pas appliquée sur la base.";
+
+function accessMigrationRequired(): ApiError {
+  return new ApiError(503, "MIGRATION_REQUIRED", ACCESS_MISSING);
 }
 
 /* ------------------------------------------------------------------ *
@@ -160,7 +180,7 @@ function monthlyAmount(amountMinor: number, interval: string): number {
  * race-safe (unique org_id + ON CONFLICT DO NOTHING). Never touches an
  * existing subscription. Returns how many were created.
  */
-export async function ensureSubscriptions(db: AuthDb = getAuthDb()): Promise<number> {
+export async function ensureSubscriptions(db: AuthDb = getAuthDb(), settings?: CrmSettings): Promise<number> {
   const missing = await db
     .select({ id: organizations.id, createdAt: organizations.createdAt })
     .from(organizations)
@@ -168,8 +188,9 @@ export async function ensureSubscriptions(db: AuthDb = getAuthDb()): Promise<num
     .where(isNull(subscriptions.id));
   if (missing.length === 0) return 0;
 
-  const plan = PLATFORM_PLANS[TRIAL_PLAN]!;
-  const days = trialDays();
+  const cfg = settings ?? (await readCrmSettings(db)).settings;
+  const plan = planFor(cfg, cfg.trialPlan)!;
+  const days = cfg.trialDays;
   let created = 0;
   for (const org of missing) {
     const start = org.createdAt;
@@ -337,12 +358,25 @@ export interface CrmClient {
   paidCdf: number;
   lastPaymentAt: string | null;
   openTasks: number;
+  /** Access state in the tenant app (sanction / automatic read-only). */
+  access: {
+    level: AccessLevel;
+    source: AccessSource;
+    /** Manual sanction stored on the org ('active' = none). */
+    manual: AccessLevel;
+    lockAt: string | null;
+    /** Days before the automatic read-only (negative = already locked). */
+    daysToLock: number | null;
+    note: string | null;
+  };
 }
 
 export interface CrmCapabilities {
   activity: boolean;
   payments: boolean;
   notes: boolean;
+  /** Sanctions + editable settings (migration 0021). */
+  access: boolean;
   warnings: string[];
 }
 
@@ -367,6 +401,10 @@ export interface PaymentRow {
   paidAt: string;
   note: string | null;
   createdAt: string;
+  /** Set on a reversal row: id of the payment it cancels. */
+  reversalOf: string | null;
+  /** True when this payment has been cancelled by a reversal row. */
+  reversed: boolean;
 }
 
 export interface TaskRow {
@@ -396,7 +434,7 @@ function maxDate(a: Date | null, b: Date | null): Date | null {
 
 async function buildRoster(db: AuthDb, activityDays: number): Promise<RosterBuild> {
   const now = new Date();
-  const capabilities: CrmCapabilities = { activity: true, payments: true, notes: true, warnings: [] };
+  const capabilities: CrmCapabilities = { activity: true, payments: true, notes: true, access: true, warnings: [] };
 
   const orgs = await db
     .select({
@@ -454,12 +492,14 @@ async function buildRoster(db: AuthDb, activityDays: number): Promise<RosterBuil
   let payments: PaymentRow[] = [];
   try {
     const rows = await db
-      .select()
+      .select(PAYMENT_COLS)
       .from(platformPayments)
       .where(inArray(platformPayments.orgId, ids))
       .orderBy(desc(platformPayments.paidAt))
       .limit(1000);
     payments = rows.map((p) => toPaymentRow(p, nameOf.get(p.orgId) ?? "—"));
+    const reversedIds = new Set(payments.map((p) => p.reversalOf).filter((x): x is string => !!x));
+    for (const p of payments) p.reversed = reversedIds.has(p.id);
   } catch (e) {
     if (!isUnavailable(e)) throw e;
     capabilities.payments = false;
@@ -484,6 +524,25 @@ async function buildRoster(db: AuthDb, activityDays: number): Promise<RosterBuil
     capabilities.notes = false;
   }
   if (!capabilities.payments || !capabilities.notes) capabilities.warnings.push(CRM_TABLES_MISSING);
+
+  // Access state (migration 0021) — degrade gracefully when columns are missing.
+  const accessMap = new Map<string, { status: string; lockAt: Date | null; note: string | null }>();
+  try {
+    const rows = await db
+      .select({
+        id: organizations.id,
+        status: organizations.status,
+        lockAt: organizations.billingLockAt,
+        note: organizations.accessNote,
+      })
+      .from(organizations)
+      .where(inArray(organizations.id, ids));
+    for (const r of rows) accessMap.set(r.id, { status: r.status, lockAt: r.lockAt, note: r.note });
+  } catch (e) {
+    if (pgCode(e) !== "42703") throw e;
+    capabilities.access = false;
+    capabilities.warnings.push(ACCESS_MISSING);
+  }
 
   const { map: activity, ok } = await collectActivity(ids, activityDays);
   if (!ok) {
@@ -526,6 +585,11 @@ async function buildRoster(db: AuthDb, activityDays: number): Promise<RosterBuil
     const lastActivity = maxDate(act?.lastSaleAt ?? null, lastSeen);
     const s = subMap.get(o.id);
     const paid = paidMap.get(o.id);
+    const acc = accessMap.get(o.id);
+    const accState = resolveAccess(acc?.status, acc?.lockAt ?? null, now);
+    const manual = (ACCESS_LEVELS as readonly string[]).includes(acc?.status ?? "")
+      ? (acc!.status as AccessLevel)
+      : "active";
     return {
       orgId: o.id,
       name: o.name,
@@ -569,13 +633,38 @@ async function buildRoster(db: AuthDb, activityDays: number): Promise<RosterBuil
       paidCdf: paid?.cdf ?? 0,
       lastPaymentAt: paid?.last ?? null,
       openTasks: taskCount.get(o.id) ?? 0,
+      access: {
+        level: accState.level,
+        source: accState.source,
+        manual,
+        lockAt: acc?.lockAt?.toISOString() ?? null,
+        daysToLock: acc?.lockAt ? Math.ceil((acc.lockAt.getTime() - now.getTime()) / DAY_MS) : null,
+        note: acc?.note ?? null,
+      },
     };
   });
 
   return { clients, activity, capabilities, payments, openTasks };
 }
 
-function toPaymentRow(p: typeof platformPayments.$inferSelect, orgName: string): PaymentRow {
+/** Columns of migration 0020 only (the roster keeps working before 0021). */
+const PAYMENT_COLS = {
+  id: platformPayments.id,
+  orgId: platformPayments.orgId,
+  amountMinor: platformPayments.amountMinor,
+  currency: platformPayments.currency,
+  method: platformPayments.method,
+  reference: platformPayments.reference,
+  months: platformPayments.months,
+  paidAt: platformPayments.paidAt,
+  note: platformPayments.note,
+  createdAt: platformPayments.createdAt,
+};
+
+function toPaymentRow(
+  p: Pick<typeof platformPayments.$inferSelect, keyof typeof PAYMENT_COLS>,
+  orgName: string,
+): PaymentRow {
   return {
     id: p.id,
     orgId: p.orgId,
@@ -589,6 +678,8 @@ function toPaymentRow(p: typeof platformPayments.$inferSelect, orgName: string):
     paidAt: p.paidAt.toISOString(),
     note: p.note,
     createdAt: p.createdAt.toISOString(),
+    reversalOf: p.reference?.startsWith("ANNUL:") ? p.reference.slice(6) : null,
+    reversed: false,
   };
 }
 
@@ -629,8 +720,14 @@ export interface CrmOverview {
   generatedAt: string;
   periodDays: number;
   trialDays: number;
+  graceDays: number;
+  settings: CrmSettings;
+  settingsAvailable: boolean;
+  settingsUpdatedAt: string | null;
+  /** Clients currently restricted or about to be (grace period). */
+  accessCounts: { readOnly: number; suspended: number; grace: number };
   kpis: {
-    clients: Kpi;
+    clients: Kpi & { newCount: number };
     activeClients: Kpi;
     sales: Kpi & { usd: number; cdf: number };
     collected: Kpi & { cdf: number };
@@ -675,7 +772,11 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
     : 30;
   const db = getAuthDb();
   await auditAccess(operatorId, "org_list", null, `crm overview (${days}d)`);
-  await ensureSubscriptions(db);
+  const cfg = await readCrmSettings(db);
+  await ensureSubscriptions(db, cfg.settings);
+  // Self-healing: keep the automatic read-only instants in line with the
+  // subscriptions and the current grace period.
+  await syncBillingLocks(db, cfg.settings.graceDays);
 
   const { clients, activity, capabilities, payments, openTasks } = await buildRoster(db, days * 2);
   const me = await db.select({ name: users.name }).from(users).where(eq(users.id, operatorId)).limit(1);
@@ -691,10 +792,11 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
   const keySet = new Set(keys);
   const prevKeySet = new Set(prevKeys);
 
-  // Clients: cumulative total per day; change = new sign-ups vs previous period.
+  // Clients: cumulative total per day; change = growth of the client base
+  // over the period (never negative unless clients were really removed).
   const created = clients.map((c) => new Date(c.createdAt).getTime());
   const newCur = created.filter((t) => t >= curStart).length;
-  const newPrev = created.filter((t) => t >= prevStart && t < curStart).length;
+  const totalAtStart = created.filter((t) => t < curStart).length;
   const clientSeries = keys.map((_, i) => {
     const endOfDay = now.getTime() - (days - 1 - i) * DAY_MS;
     return created.filter((t) => t <= endOfDay).length;
@@ -763,9 +865,33 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
 
   // Watchlist — what needs the admin's attention, most urgent first.
   const watch: (WatchItem & { rank: number })[] = [];
+  const accessCounts = { readOnly: 0, suspended: 0, grace: 0 };
   for (const c of clients) {
     const s = c.subscription;
-    if (s?.effectiveStatus === "past_due")
+    const a = c.access;
+    if (a.level === "suspended") accessCounts.suspended++;
+    else if (a.level === "read_only") accessCounts.readOnly++;
+    else if (s && s.daysLeft < 0 && a.daysToLock !== null && a.daysToLock >= 0) accessCounts.grace++;
+
+    if (a.level === "suspended")
+      watch.push({ orgId: c.orgId, name: c.name, level: "danger", reason: "Compte suspendu", rank: -2 });
+    else if (a.level === "read_only")
+      watch.push({
+        orgId: c.orgId,
+        name: c.name,
+        level: "danger",
+        reason: a.source === "manual" ? "En lecture seule (sanction)" : "En lecture seule (impayé)",
+        rank: -1,
+      });
+    else if (s && s.daysLeft < 0 && a.daysToLock !== null && a.daysToLock > 0)
+      watch.push({
+        orgId: c.orgId,
+        name: c.name,
+        level: "danger",
+        reason: `${s.effectiveStatus === "trial_expired" ? "Essai terminé" : "Échéance dépassée"} — lecture seule dans ${a.daysToLock} j`,
+        rank: 0,
+      });
+    else if (s?.effectiveStatus === "past_due")
       watch.push({ orgId: c.orgId, name: c.name, level: "danger", reason: "Paiement en retard", rank: 0 });
     else if (s?.effectiveStatus === "renewal_due")
       watch.push({ orgId: c.orgId, name: c.name, level: "danger", reason: `Échéance dépassée de ${-s.daysLeft} j`, rank: 1 });
@@ -782,9 +908,20 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
     operator: { name: me[0]?.name ?? operatorEmail, email: operatorEmail },
     generatedAt: now.toISOString(),
     periodDays: days,
-    trialDays: trialDays(),
+    trialDays: cfg.settings.trialDays,
+    graceDays: cfg.settings.graceDays,
+    settings: cfg.settings,
+    settingsAvailable: cfg.available && capabilities.access,
+    settingsUpdatedAt: cfg.updatedAt,
+    accessCounts,
     kpis: {
-      clients: { value: clients.length, previous: newPrev, changePct: pct(newCur, newPrev), series: clientSeries },
+      clients: {
+        value: clients.length,
+        previous: totalAtStart,
+        changePct: pct(clients.length, totalAtStart),
+        series: clientSeries,
+        newCount: newCur,
+      },
       activeClients: { value: activeCur, previous: activePrev, changePct: pct(activeCur, activePrev), series: activeSeries },
       sales: { value: salesCur, previous: salesPrev, changePct: pct(salesCur, salesPrev), series: salesSeries, usd: usdCur, cdf: cdfCur },
       collected: { value: collectedCur, previous: collectedPrev, changePct: pct(collectedCur, collectedPrev), series: collectedSeries, cdf: collectedCdf },
@@ -797,7 +934,7 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
     payments,
     tasks: openTasks,
     capabilities,
-    plansCatalog: Object.values(PLATFORM_PLANS).map((p) => ({
+    plansCatalog: planCatalog(cfg.settings).map((p) => ({
       code: p.code,
       label: p.label,
       amountMinor: p.amountMinor,
@@ -927,6 +1064,8 @@ const recordPaymentBody = z.object({
   paidAt: z.string().datetime({ offset: true }).optional(),
   note: z.string().trim().max(500).optional(),
   plan: z.enum(["free", "pro", "enterprise"]).optional(),
+  /** Also lift a MANUAL sanction (read-only / suspension) of this client. */
+  liftSanction: z.boolean().optional(),
 });
 
 function fmtAmount(minor: number, currency: Currency): string {
@@ -960,16 +1099,17 @@ export async function recordPayment(headers: Headers, orgId: string, raw: unknow
     throw new ApiError(400, "INVALID_DATE", "La date de paiement ne peut pas être dans le futur.");
   }
 
-  await ensureSubscriptions(db);
+  const { settings } = await readCrmSettings(db);
+  await ensureSubscriptions(db, settings);
   try {
-    return await db.transaction(async (tx) => {
-      const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1))[0];
+    const result = await db.transaction(async (tx) => {
+      const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1).for("update"))[0];
       if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
       const paidUp = sub.status === "active" && sub.currentPeriodEnd.getTime() > now.getTime();
       const newStart = paidUp ? sub.currentPeriodStart : now;
       const newEnd = addMonths(paidUp ? sub.currentPeriodEnd : now, body.months);
       const newPlan = body.plan ?? sub.plan;
-      const planDef = getPlanDef(newPlan)!;
+      const planDef = planFor(settings, newPlan)!;
       const planChanged = newPlan !== sub.plan;
       const newSeats = planChanged ? planDef.seats : sub.seats;
       const newAmount = planChanged ? planDef.amountMinor : sub.amountMinor;
@@ -1001,6 +1141,9 @@ export async function recordPayment(headers: Headers, orgId: string, raw: unknow
         operatorId,
         note: body.note || null,
         createdAt: now,
+        periodEndBefore: sub.currentPeriodEnd,
+        periodEndAfter: newEnd,
+        statusBefore: sub.status,
       });
 
       const ref = body.reference ? ` (réf. ${body.reference})` : "";
@@ -1028,6 +1171,12 @@ export async function recordPayment(headers: Headers, orgId: string, raw: unknow
         subscription: { plan: newPlan, status: "active", periodEnd: newEnd.toISOString() },
       };
     });
+    // The new period end lifts the automatic read-only immediately.
+    await syncBillingLocks(db, settings.graceDays, orgId);
+    if (body.liftSanction) {
+      await applyAccess(db, operatorId, orgId, "active", "Sanction levée suite au paiement", null);
+    }
+    return result;
   } catch (e) {
     if (isUnavailable(e)) throw migrationRequired();
     throw e;
@@ -1075,6 +1224,9 @@ export async function extendTrial(headers: Headers, orgId: string, raw: unknown)
       createdAt: now,
     });
     return { periodEnd: newEnd.toISOString() };
+  }).then(async (r) => {
+    await syncBillingLocks(db, (await readCrmSettings(db)).settings.graceDays, orgId);
+    return r;
   });
 }
 
@@ -1131,4 +1283,288 @@ export async function completeTask(headers: Headers, noteId: string) {
     if (isUnavailable(e)) throw migrationRequired();
     throw e;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Access control: sanctions (manual read-only / suspension)
+ * ------------------------------------------------------------------ */
+
+export const ACCESS_LABELS: Record<AccessLevel, string> = {
+  active: "Accès normal",
+  read_only: "Lecture seule",
+  suspended: "Suspendu",
+};
+
+const setAccessBody = z.object({
+  level: z.enum(ACCESS_LEVELS),
+  reason: z.string().trim().min(4).max(500),
+  /** Message shown to the client in its app (optional). */
+  note: z.string().trim().max(300).optional(),
+});
+
+/** Write the manual access state + audit (billing ledger + CRM timeline). */
+async function applyAccess(
+  db: AuthDb,
+  operatorId: string,
+  orgId: string,
+  level: AccessLevel,
+  reason: string,
+  note: string | null,
+): Promise<{ previous: AccessLevel; level: AccessLevel }> {
+  await ensureSubscriptions(db);
+  try {
+    return await db.transaction(async (tx) => {
+      const org = (
+        await tx
+          .select({ status: organizations.status, note: organizations.accessNote })
+          .from(organizations)
+          .where(eq(organizations.id, orgId))
+          .limit(1)
+          .for("update")
+      )[0];
+      if (!org) throw new ApiError(404, "NOT_FOUND", "Organisation introuvable.");
+      const previous = ((ACCESS_LEVELS as readonly string[]).includes(org.status) ? org.status : "active") as AccessLevel;
+      const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1))[0];
+      if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
+      const newNote = level === "active" ? null : note;
+      if (previous === level && (org.note ?? null) === newNote) return { previous, level };
+
+      const now = new Date();
+      await tx
+        .update(organizations)
+        .set({ status: level, accessNote: newNote, updatedAt: now })
+        .where(eq(organizations.id, orgId));
+      const text = `Accès : ${ACCESS_LABELS[previous]} → ${ACCESS_LABELS[level]} — ${reason}` + (newNote ? ` (message au client : « ${newNote} »)` : "");
+      await tx.insert(billingEvents).values({
+        id: uuidv7(),
+        subscriptionId: sub.id,
+        orgId,
+        action: "status_changed",
+        operatorId,
+        reason: text,
+        previousPlan: sub.plan,
+        previousStatus: sub.status,
+        previousSeats: sub.seats,
+        newPlan: sub.plan,
+        newStatus: sub.status,
+        newSeats: sub.seats,
+        createdAt: now,
+      });
+      try {
+        await tx.insert(platformClientNotes).values({
+          id: uuidv7(),
+          orgId,
+          operatorId,
+          kind: "sanction",
+          body: text,
+          dueAt: null,
+          doneAt: null,
+          createdAt: now,
+        });
+      } catch (e) {
+        if (!isUnavailable(e)) throw e;
+        // 0020 missing would have aborted the tx: rethrow as a clear message.
+        throw migrationRequired();
+      }
+      return { previous, level };
+    });
+  } catch (e) {
+    if (pgCode(e) === "42703") throw accessMigrationRequired();
+    throw e;
+  }
+}
+
+/** Sanction a client (read-only / suspended) or restore normal access. */
+export async function setClientAccess(headers: Headers, orgId: string, raw: unknown) {
+  const body = setAccessBody.parse(raw);
+  const { operatorId } = await requirePlatformAdmin(headers);
+  assertOrgId(orgId);
+  const db = getAuthDb();
+  return applyAccess(db, operatorId, orgId, body.level, body.reason, body.note || null);
+}
+
+/* ------------------------------------------------------------------ *
+ * Adjustments: due date, payment reversal, settings
+ * ------------------------------------------------------------------ */
+
+const adjustPeriodBody = z
+  .object({
+    /** Add (positive) or remove (negative) days to the current due date. */
+    days: z.number().int().min(-365).max(365).refine((n) => n !== 0, "Nombre de jours nul.").optional(),
+    /** Or set the due date directly (ISO). */
+    until: z.string().datetime({ offset: true }).optional(),
+    reason: z.string().trim().min(4).max(500),
+  })
+  .refine((b) => (b.days !== undefined) !== (b.until !== undefined), {
+    message: "Indiquez soit un nombre de jours, soit une date.",
+  });
+
+/**
+ * Move the due date of ANY subscription (trial or paid): offer days, fix a
+ * mistake, align on a date… Audited; re-syncs the automatic read-only.
+ */
+export async function adjustPeriod(headers: Headers, orgId: string, raw: unknown) {
+  const body = adjustPeriodBody.parse(raw);
+  const { operatorId } = await requirePlatformAdmin(headers);
+  assertOrgId(orgId);
+  const db = getAuthDb();
+  const { settings } = await readCrmSettings(db);
+  await ensureSubscriptions(db, settings);
+  const now = new Date();
+  const result = await db.transaction(async (tx) => {
+    const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1).for("update"))[0];
+    if (!sub) throw new ApiError(404, "NOT_FOUND", "Organisation introuvable.");
+    let newEnd: Date;
+    if (body.until) {
+      newEnd = new Date(body.until);
+    } else {
+      // Offering days to a lapsed client counts from today, not from the past.
+      const base = body.days! > 0 && sub.currentPeriodEnd.getTime() < now.getTime() ? now : sub.currentPeriodEnd;
+      newEnd = new Date(base.getTime() + body.days! * DAY_MS);
+    }
+    if (newEnd.getTime() <= sub.currentPeriodStart.getTime()) {
+      throw new ApiError(400, "INVALID_DATE", "La nouvelle échéance doit être après le début de la période.");
+    }
+    if (newEnd.getTime() > now.getTime() + 3 * 366 * DAY_MS) {
+      throw new ApiError(400, "INVALID_DATE", "Échéance trop lointaine (3 ans maximum).");
+    }
+    await tx.update(subscriptions).set({ currentPeriodEnd: newEnd, updatedAt: now }).where(eq(subscriptions.id, sub.id));
+    const delta = Math.round((newEnd.getTime() - sub.currentPeriodEnd.getTime()) / DAY_MS);
+    await tx.insert(billingEvents).values({
+      id: uuidv7(),
+      subscriptionId: sub.id,
+      orgId,
+      action: "period_renewed",
+      operatorId,
+      reason:
+        `Échéance ajustée : ${sub.currentPeriodEnd.toISOString().slice(0, 10)} → ${newEnd.toISOString().slice(0, 10)}` +
+        ` (${delta >= 0 ? "+" : ""}${delta} j) — ${body.reason}`,
+      previousPlan: sub.plan,
+      previousStatus: sub.status,
+      previousSeats: sub.seats,
+      newPlan: sub.plan,
+      newStatus: sub.status,
+      newSeats: sub.seats,
+      createdAt: now,
+    });
+    return { periodEnd: newEnd.toISOString(), deltaDays: delta };
+  });
+  await syncBillingLocks(db, settings.graceDays, orgId);
+  return result;
+}
+
+const reversePaymentBody = z.object({ reason: z.string().trim().min(4).max(500) });
+
+/**
+ * Cancel a payment recorded by mistake. The ledger is append-only: a
+ * REVERSAL row (negative amount and months) is added, and the months the
+ * payment had granted are removed from the due date. A payment can be
+ * reversed once; a reversal cannot be reversed.
+ */
+export async function reversePayment(headers: Headers, paymentId: string, raw: unknown) {
+  const body = reversePaymentBody.parse(raw);
+  const { operatorId } = await requirePlatformAdmin(headers);
+  if (!UUID_RE.test(paymentId)) throw new ApiError(404, "NOT_FOUND", "Paiement introuvable.");
+  const db = getAuthDb();
+  const { settings } = await readCrmSettings(db);
+  try {
+    const result = await db.transaction(async (tx) => {
+      const pay = (await tx.select().from(platformPayments).where(eq(platformPayments.id, paymentId)).limit(1))[0];
+      if (!pay) throw new ApiError(404, "NOT_FOUND", "Paiement introuvable.");
+      if (pay.amountMinor <= 0) throw new ApiError(409, "IS_REVERSAL", "Une annulation ne peut pas être annulée.");
+      const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, pay.orgId)).limit(1).for("update"))[0];
+      if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
+      // Serialized by the subscription row lock above.
+      const already = await tx
+        .select({ id: platformPayments.id })
+        .from(platformPayments)
+        .where(and(eq(platformPayments.orgId, pay.orgId), eq(platformPayments.reference, `ANNUL:${pay.id}`)))
+        .limit(1);
+      if (already[0]) throw new ApiError(409, "ALREADY_REVERSED", "Ce paiement a déjà été annulé.");
+
+      const now = new Date();
+      // Exact undo when the payment recorded what it replaced: remove the
+      // time it granted (after − before), even if the date moved since.
+      // Older payments: remove the months.
+      const newEnd =
+        pay.periodEndBefore && pay.periodEndAfter
+          ? new Date(sub.currentPeriodEnd.getTime() - (pay.periodEndAfter.getTime() - pay.periodEndBefore.getTime()))
+          : addMonths(sub.currentPeriodEnd, -pay.months);
+      // Restore the previous status (e.g. back to an expired trial) when the
+      // payment is what made the subscription active.
+      const restoredStatus =
+        pay.statusBefore && sub.status === "active" && pay.statusBefore !== "active"
+          ? (pay.statusBefore as typeof sub.status)
+          : sub.status;
+      const reversalId = uuidv7();
+      await tx.insert(platformPayments).values({
+        id: reversalId,
+        orgId: pay.orgId,
+        subscriptionId: sub.id,
+        amountMinor: -pay.amountMinor,
+        currency: pay.currency,
+        method: pay.method,
+        reference: `ANNUL:${pay.id}`,
+        months: -pay.months,
+        paidAt: now,
+        operatorId,
+        note: body.reason,
+        createdAt: now,
+      });
+      await tx
+        .update(subscriptions)
+        .set({ currentPeriodEnd: newEnd, status: restoredStatus, updatedAt: now })
+        .where(eq(subscriptions.id, sub.id));
+      await tx.insert(billingEvents).values({
+        id: uuidv7(),
+        subscriptionId: sub.id,
+        orgId: pay.orgId,
+        action: "period_renewed",
+        operatorId,
+        reason:
+          `Paiement annulé : ${fmtAmount(pay.amountMinor, pay.currency as Currency)} du ${pay.paidAt.toISOString().slice(0, 10)}` +
+          ` — échéance ramenée au ${newEnd.toISOString().slice(0, 10)} — ${body.reason}`,
+        previousPlan: sub.plan,
+        previousStatus: sub.status,
+        previousSeats: sub.seats,
+        newPlan: sub.plan,
+        newStatus: restoredStatus,
+        newSeats: sub.seats,
+        createdAt: now,
+      });
+      return { reversalId, orgId: pay.orgId, periodEnd: newEnd.toISOString() };
+    });
+    await syncBillingLocks(db, settings.graceDays, result.orgId);
+    return result;
+  } catch (e) {
+    if (isUnavailable(e)) throw migrationRequired();
+    throw e;
+  }
+}
+
+/**
+ * Save the console settings (prices, trial, grace, support contact).
+ * New prices apply to NEW subscriptions and plan changes; existing
+ * subscriptions keep their price unless changed one by one. A new grace
+ * period re-syncs every client's automatic read-only date.
+ */
+export async function updateCrmSettings(headers: Headers, raw: unknown) {
+  const settings = crmSettingsSchema.parse(raw);
+  const { operatorId } = await requirePlatformAdmin(headers);
+  const db = getAuthDb();
+  const now = new Date();
+  try {
+    await db
+      .insert(platformSettings)
+      .values({ key: SETTINGS_KEY, value: settings, updatedAt: now, updatedBy: operatorId })
+      .onConflictDoUpdate({
+        target: platformSettings.key,
+        set: { value: settings, updatedAt: now, updatedBy: operatorId },
+      });
+  } catch (e) {
+    if (isUnavailable(e)) throw accessMigrationRequired();
+    throw e;
+  }
+  await syncBillingLocks(db, settings.graceDays);
+  return { settings, updatedAt: now.toISOString() };
 }

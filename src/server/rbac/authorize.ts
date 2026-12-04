@@ -2,6 +2,7 @@ import { eq, and } from "drizzle-orm";
 import type { TenantDb } from "../../db/tenant";
 import { members, users } from "../../db/schema/auth";
 import { branchAccess } from "../../db/schema/org";
+import { enforceOrgAccess, OrgAccessError } from "../access";
 import {
   BRANCH_SCOPED,
   parseRoleList,
@@ -27,7 +28,9 @@ export class AuthorizationError extends Error {
     | "NOT_A_MEMBER"
     | "FORBIDDEN"
     | "NO_BRANCH_ACCESS"
-    | "APPROVAL_REVOKED";
+    | "APPROVAL_REVOKED"
+    | "ORG_READ_ONLY"
+    | "ORG_SUSPENDED";
   readonly status = 403;
   constructor(reason: AuthorizationError["reason"], message: string) {
     super(message);
@@ -125,6 +128,15 @@ export async function authorize(
       "FORBIDDEN",
       `Le rôle n’autorise pas : ${ctx.permission}`,
     );
+  }
+
+  // F5 — the SaaS platform's sanction (manual) or expired subscription
+  // (automatic read-only) applies to EVERY member, owners included.
+  try {
+    await enforceOrgAccess(db, ctx.permission);
+  } catch (e) {
+    if (e instanceof OrgAccessError) throw new AuthorizationError(e.reason, e.message);
+    throw e;
   }
 
   if (BRANCH_SCOPED.has(ctx.permission)) {

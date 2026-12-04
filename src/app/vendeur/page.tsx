@@ -33,6 +33,7 @@ import { applyTheme, clearTheme, getStoredMode, type ThemeMode } from "@/themes/
 import { useBranding } from "@/lib/use-branding";
 import { StockPanel } from "@/components/stock-panel";
 import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
+import { OrgAccessBanner, OrgSuspendedScreen, type ClientAccess } from "@/components/org-access-notice";
 import { signOut } from "@/lib/auth-client";
 import { formatMinor, type Currency } from "@/lib/money";
 
@@ -57,6 +58,7 @@ interface Me {
   } | null;
   role?: string | null;
   permissions?: string[];
+  access?: ClientAccess | null;
 }
 interface SaleRow {
   id: string;
@@ -195,6 +197,15 @@ export default function VendeurPage() {
     );
   }
   if (!me.data.authenticated || !me.data.organization) return null;
+  if (me.data.access?.level === "suspended") {
+    return (
+      <OrgSuspendedScreen
+        access={me.data.access}
+        orgName={me.data.organization.brandName ?? me.data.organization.name}
+        onSignOut={() => signOut().then(() => router.replace("/auth"))}
+      />
+    );
+  }
 
   const org = me.data.organization;
   const userName = me.data.user?.name ?? "Vendeur";
@@ -243,6 +254,7 @@ export default function VendeurPage() {
         </header>
         <VendeurMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
+          <OrgAccessBanner access={me.data.access} />
           {approvalBlocked ? <ApprovalBlockedNotice /> : <>
           {/* ============ SECTION : VUE D'ENSEMBLE ============ */}
           {section === "overview" && (
