@@ -285,6 +285,7 @@ export default function AuthPage() {
         Vos données restent dans votre organisation, isolées des autres clients.
       </p>
       <nav className="-mt-3 flex justify-center gap-4 text-xs text-muted-foreground">
+        <Link href="/tarifs" className="underline">Tarifs</Link>
         <Link href="/conditions" className="underline">Conditions</Link>
         <Link href="/confidentialite" className="underline">Confidentialité</Link>
       </nav>

@@ -64,6 +64,7 @@ export const cashSessionStatusEnum = pgEnum("cash_session_status", [
 export const subscriptionPlanEnum = pgEnum("subscription_plan", [
   "free",
   "pro",
+  "duo",
   "enterprise",
 ]);
 

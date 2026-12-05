@@ -37,7 +37,7 @@ import { products } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { syncBillingLocks } from "./access";
-import { readCrmSettings } from "./platform-settings";
+import { PLAN_CODES, readCrmSettings } from "./platform-settings";
 
 /* Plan catalog: moved to ./plans (shared without import cycles). */
 export { PLATFORM_PLANS, getPlanDef, type PlanDef } from "./plans";
@@ -402,7 +402,7 @@ export async function getOrgDetail(
 
 const updateSubscriptionBody = z
   .object({
-    plan: z.enum(["free", "pro", "enterprise"]).optional(),
+    plan: z.enum(PLAN_CODES).optional(),
     status: z
       .enum(["trialing", "active", "past_due", "canceled", "suspended"])
       .optional(),
@@ -728,7 +728,7 @@ export async function platformStats(headers: Headers): Promise<{
     .from(subscriptions)
     .groupBy(subscriptions.plan);
 
-  const plans: Record<string, number> = { free: 0, pro: 0, enterprise: 0 };
+  const plans: Record<string, number> = { free: 0, pro: 0, duo: 0, enterprise: 0 };
   for (const r of planRows) plans[r.plan] = r.c;
 
   return {

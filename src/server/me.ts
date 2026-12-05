@@ -10,6 +10,7 @@ import { parseRoleList, effectivePermissions } from "./rbac/permissions";
 import { withTenantDb } from "../db/tenant";
 import { memberControls } from "../db/schema/team";
 import { accessInfoFor, type AccessInfo } from "./access";
+import { ensureOrgBilling } from "./platform-crm";
 
 /**
  * Current-user profile (ROADMAP 1.6) — everything the shell UI needs:
@@ -180,6 +181,9 @@ export async function getMe(headers: Headers): Promise<Me> {
   me.memberStatus = roles.includes("owner") ? "active" : status;
   me.notificationMutes = controls?.mutes ?? [];
   me.permissions = me.memberStatus === "active" ? [...effectivePermissions(selectedMembership.role, controls)] : [];
+  // New business: create its 15-day trial + read-only date right away
+  // (previously only when the VANNY console was opened).
+  await ensureOrgBilling(authDb, orgId).catch(() => {});
   me.access = await accessInfoFor(authDb, orgId, {
     manager: roles.some((r) => r === "owner" || r === "admin"),
     timezone: org.timezone ?? null,

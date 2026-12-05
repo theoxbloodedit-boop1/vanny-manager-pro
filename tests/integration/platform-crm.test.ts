@@ -187,7 +187,7 @@ describe("overview", () => {
   it("gives every org without a subscription a free trial, once (idempotent, audited)", async () => {
     const o1 = await crmOverview(adminH, 30);
     const a = o1.clients.find((c) => c.orgId === orgA.orgId)!;
-    expect(a.subscription).toMatchObject({ plan: "pro", status: "trialing", effectiveStatus: "trialing" });
+    expect(a.subscription).toMatchObject({ plan: "enterprise", status: "trialing", effectiveStatus: "trialing" });
     expect(a.subscription!.daysLeft).toBeGreaterThanOrEqual(29);
     // B kept the subscription created through the console (never overwritten).
     expect(o1.clients.find((c) => c.orgId === orgB.orgId)!.subscription!.plan).toBe("enterprise");
@@ -199,7 +199,7 @@ describe("overview", () => {
     expect(ev.rows).toEqual([{ operator_id: "system" }]);
     const log = await admin.query(`SELECT count(*)::int AS n FROM platform_access_log WHERE detail LIKE 'crm overview%'`);
     expect(log.rows[0].n).toBeGreaterThanOrEqual(2);
-    expect(o1.plans).toMatchObject({ pro: 1, enterprise: 1 });
+    expect(o1.plans).toMatchObject({ pro: 0, duo: 0, enterprise: 2 });
     expect(o1.capabilities).toMatchObject({ activity: true, payments: true, notes: true });
   });
 

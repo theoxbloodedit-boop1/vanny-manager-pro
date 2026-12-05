@@ -38,7 +38,9 @@ import { syncBillingLocks } from "./access";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { isVirtualEmail } from "./phone";
-import { PLATFORM_PLANS } from "./plans";
+import { contactEmail } from "../lib/contact";
+import { PAID_PLAN_CODES, PLATFORM_PLANS, smallestPlanFor } from "./plans";
+import { countActiveActivities } from "./plan-limits";
 import { applySubscriptionPayment, ensureSubscriptions, ONLINE_PAYMENT_METHOD_LABELS } from "./platform-crm";
 import { readCrmSettings, type CrmSettings, type PlanCode } from "./platform-settings";
 import { MemoryRateLimiter } from "./rate-limit";
@@ -56,7 +58,7 @@ import {
 } from "./saspay";
 
 export const MONTH_OPTIONS = [1, 3, 6, 12] as const;
-const PAYABLE_PLANS = ["pro", "enterprise"] as const;
+const PAYABLE_PLANS = PAID_PLAN_CODES;
 const OPEN_STATUSES = ["creating", "pending"] as const;
 /** A checkout older than this is no longer polled (SasPay session expires earlier). */
 const OPEN_WINDOW_MS = 72 * 3_600_000;
@@ -126,7 +128,12 @@ async function requireBillingManager(headers: Headers): Promise<Payer> {
 export interface PlanOffer {
   plan: PlanCode;
   label: string;
-  seats: number;
+  /** « 1 activité », « 2 activités », « Activités illimitées ». */
+  tagline: string;
+  /** null = unlimited. */
+  maxActivities: number | null;
+  /** Too small for the business's current number of activities. */
+  tooSmall: boolean;
   /** Monthly price per currency; a currency is absent when not offered. */
   monthly: Partial<Record<PayCurrency, number>>;
   current: boolean;
@@ -141,19 +148,30 @@ type SubRow = typeof subscriptions.$inferSelect;
  * from USD: it exists only when the team typed an FC price.
  */
 export function monthlyPrice(settings: CrmSettings, sub: SubRow | undefined, plan: PlanCode, currency: PayCurrency): number {
-  if (sub && sub.plan === plan && sub.currency === currency && sub.amountMinor > 0) return sub.amountMinor;
+  // Only a PAYING client has a negotiated price; a trial row merely copied the
+  // catalogue price at signup (possibly an old one).
+  if (sub && sub.status !== "trialing" && sub.plan === plan && sub.currency === currency && sub.amountMinor > 0) return sub.amountMinor;
   const p = settings.plans[plan];
   return currency === "USD" ? p.amountMinor : p.amountCdfMinor;
 }
 
-export function planOffers(settings: CrmSettings, sub: SubRow | undefined): PlanOffer[] {
+export function planOffers(settings: CrmSettings, sub: SubRow | undefined, activityCount = 0): PlanOffer[] {
   return PAYABLE_PLANS.map((plan) => {
     const monthly: PlanOffer["monthly"] = {};
     for (const c of ["USD", "CDF"] as const) {
       const v = monthlyPrice(settings, sub, plan, c);
       if (v > 0) monthly[c] = v;
     }
-    return { plan, label: PLATFORM_PLANS[plan]!.label, seats: settings.plans[plan].seats, monthly, current: sub?.plan === plan };
+    const def = PLATFORM_PLANS[plan]!;
+    return {
+      plan,
+      label: def.label,
+      tagline: def.tagline,
+      maxActivities: def.maxActivities,
+      tooSmall: def.maxActivities !== null && activityCount > def.maxActivities,
+      monthly,
+      current: sub?.plan === plan && sub.status !== "trialing",
+    };
   }).filter((o) => Object.keys(o.monthly).length > 0);
 }
 
@@ -195,8 +213,12 @@ export interface BillingPage {
   /** Why online payment is unavailable (shown simply to the client). */
   unavailable: null | "not_configured" | "org_sanctioned";
   sandbox: boolean;
-  subscription: null | { plan: string; planLabel: string; status: string; periodEnd: string; expired: boolean };
+  subscription: null | { plan: string; planLabel: string; status: string; periodEnd: string; expired: boolean; trialing: boolean };
   offers: PlanOffer[];
+  /** Active activities of the business (decides the smallest plan). */
+  activityCount: number;
+  /** Plan to preselect. */
+  suggestedPlan: PlanCode;
   months: readonly number[];
   checkouts: CheckoutView[];
   supportPhone: string;
@@ -220,6 +242,11 @@ export async function billingPage(headers: Headers): Promise<BillingPage> {
     .orderBy(desc(subscriptionCheckouts.createdAt))
     .limit(6);
   const unavailable = !cfg.config ? "not_configured" : payer.orgStatus !== "active" ? "org_sanctioned" : null;
+  const activityCount = await withTenantDb(payer.orgId, (tdb) => countActiveActivities(tdb));
+  const offers = planOffers(settings, sub, activityCount);
+  const fitting = smallestPlanFor(activityCount);
+  const current = offers.find((o) => o.current && !o.tooSmall);
+  const suggestedPlan = (current?.plan ?? offers.find((o) => o.plan === fitting)?.plan ?? offers.find((o) => !o.tooSmall)?.plan ?? fitting) as PlanCode;
   return {
     enabled: unavailable === null,
     unavailable,
@@ -231,9 +258,12 @@ export async function billingPage(headers: Headers): Promise<BillingPage> {
           status: sub.status,
           periodEnd: sub.currentPeriodEnd.toISOString(),
           expired: sub.currentPeriodEnd.getTime() <= Date.now(),
+          trialing: sub.status === "trialing",
         }
       : null,
-    offers: planOffers(settings, sub),
+    offers,
+    activityCount,
+    suggestedPlan,
     months: MONTH_OPTIONS,
     checkouts: rows.map(view),
     supportPhone: settings.supportPhone,
@@ -254,11 +284,7 @@ function customerEmailFor(email: string): string {
   if (!isVirtualEmail(email)) return email;
   // Phone accounts have no mailbox: SasPay requires an email, so receipts go
   // to VANNY's own billing address (never to an address nobody owns).
-  return (
-    process.env.SASPAY_CUSTOMER_EMAIL_FALLBACK?.trim() ||
-    process.env.LEGAL_CONTACT_EMAIL?.trim() ||
-    "support@vanny.app"
-  );
+  return process.env.SASPAY_CUSTOMER_EMAIL_FALLBACK?.trim() || contactEmail();
 }
 
 function phoneFromVirtualEmail(email: string): string | undefined {
@@ -285,6 +311,18 @@ export async function startCheckout(headers: Headers, raw: unknown): Promise<{ c
   const monthly = monthlyPrice(settings, sub, body.plan, body.currency);
   if (monthly <= 0) {
     throw new ApiError(400, "CURRENCY_NOT_OFFERED", body.currency === "CDF" ? "Le paiement en francs n’est pas proposé pour ce plan." : "Prix non disponible pour ce plan.");
+  }
+  const maxActivities = PLATFORM_PLANS[body.plan]!.maxActivities;
+  if (maxActivities !== null) {
+    const count = await withTenantDb(payer.orgId, (tdb) => countActiveActivities(tdb));
+    if (count > maxActivities) {
+      const better = PLATFORM_PLANS[smallestPlanFor(count)]!;
+      throw new ApiError(
+        400,
+        "PLAN_TOO_SMALL",
+        `Vous avez ${count} activités : la formule ${PLATFORM_PLANS[body.plan]!.label} n’en permet que ${maxActivities}. Choisissez la formule ${better.label}.`,
+      );
+    }
   }
   const amountMinor = monthly * body.months;
   const now = new Date();

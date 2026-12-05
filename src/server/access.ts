@@ -28,7 +28,7 @@ import type { AuthDb } from "../auth/db";
 import type { TenantDb } from "../db/tenant";
 import { organizations } from "../db/schema/org";
 import { subscriptions } from "../db/schema/platform";
-import { PLATFORM_PLANS } from "./plans";
+import { PAID_PLAN_CODES, PLATFORM_PLANS } from "./plans";
 import type { Permission } from "./rbac/permissions";
 import { readCrmSettings, sqlState } from "./platform-settings";
 import { readSasPayConfig } from "./saspay";
@@ -252,10 +252,16 @@ export async function accessInfoFor(
     const tz = opts.timezone;
     const trial = sub?.status === "trialing";
     const price = sub && sub.amountMinor > 0 ? `${fmtPrice(sub.amountMinor, sub.currency)} / mois` : null;
+    const canPayOnline = opts.manager && orgRow.status === "active" && Boolean(readSasPayConfig().config);
+    const paidPrices = PAID_PLAN_CODES.map((c) => settings.plans[c].amountMinor).filter((n) => n > 0);
+    const cheapest = paidPrices.length > 0 ? Math.min(...paidPrices) : 500;
+    const payNow = canPayOnline ? " Touchez « Payer maintenant »." : "";
     const payHint = opts.manager
-      ? price
-        ? ` Abonnement ${PLATFORM_PLANS[sub!.plan]?.label ?? sub!.plan} : ${price}.`
-        : ""
+      ? trial
+        ? ` Formules à partir de ${fmtPrice(cheapest, "USD")} par mois.${payNow}`
+        : price
+          ? ` Abonnement ${PLATFORM_PLANS[sub!.plan]?.label ?? sub!.plan} : ${price}.${payNow}`
+          : payNow
       : " Prévenez le responsable de l’entreprise.";
 
     let banner: AccessInfo["banner"] = null;
@@ -308,7 +314,7 @@ export async function accessInfoFor(
       currency: opts.manager ? (sub?.currency ?? null) : null,
       supportPhone: settings.supportPhone,
       paymentInstructions: opts.manager ? settings.paymentInstructions : "",
-      canPayOnline: opts.manager && orgRow.status === "active" && Boolean(readSasPayConfig().config),
+      canPayOnline,
     };
   } catch {
     return null;

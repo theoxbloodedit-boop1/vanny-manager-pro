@@ -23,6 +23,7 @@
  *     (see reset-link-capture.ts) — no mail is sent in the assisted path;
  *   - the reset revokes all sessions of the account (auth config).
  */
+import { defaultSupportPhone } from "../lib/contact";
 import { eq } from "drizzle-orm";
 import * as z from "zod";
 import { getAuth } from "../auth";
@@ -168,7 +169,7 @@ export async function getPublicSupportInfo(): Promise<{
   try {
     supportPhone = (await readCrmSettings()).settings.supportPhone;
   } catch {
-    supportPhone = process.env.PLATFORM_SUPPORT_PHONE?.trim().slice(0, 40) ?? "";
+    supportPhone = defaultSupportPhone();
   }
   const transport = process.env.MAIL_TRANSPORT ?? "none";
   const emailReset =

@@ -9,6 +9,8 @@ import { closeTenantPool } from "../../src/db/tenant";
 import { runOnboarding } from "../../src/server/onboarding";
 import { takeCapturedMails } from "../../src/server/email";
 import { createCategory } from "../../src/server/catalog";
+import { createActivity, updateActivity } from "../../src/server/catalog-engine";
+import { limitMessage } from "../../src/server/plan-limits";
 import { getMe } from "../../src/server/me";
 import { crmOverview, setClientAccess, updateCrmSettings } from "../../src/server/platform-crm";
 import { readCrmSettings } from "../../src/server/platform-settings";
@@ -334,5 +336,81 @@ describe("SasPay online payment", () => {
     const rows = await q(`SELECT status FROM subscription_checkouts WHERE status = 'failed'`);
     expect(rows.length).toBeGreaterThan(0);
     expect(requests.every((r) => r.auth === "Bearer sk_test_fake")).toBe(true);
+  });
+});
+
+describe("Pricing: Solo 1 activité · Duo 2 · Illimité (limits never apply during the trial)", () => {
+  const ids: string[] = [];
+
+  it("default catalogue: Solo 5 $, Duo 10 $, Illimité 25 $, 15-day trial on Illimité", async () => {
+    const { settings } = await readCrmSettings(getAuthDb());
+    expect(settings.plans.pro.amountMinor).toBe(500);
+    expect(settings.plans.duo.amountMinor).toBe(1000);
+    expect(settings.plans.enterprise.amountMinor).toBe(2500);
+    const page = await billingPage(ownerH);
+    expect(page.offers.map((o) => [o.plan, o.label, o.monthly.USD])).toEqual([
+      ["pro", "Solo", 500],
+      ["duo", "Duo", 1000],
+      ["enterprise", "Illimité", 2500],
+    ]);
+  });
+
+  it("during the trial: as many activities as wanted", async () => {
+    await q(`UPDATE subscriptions SET status = 'trialing', current_period_end = now() + interval '10 days' WHERE org_id = $1`, [orgId]);
+    await crmOverview(adminH, 30);
+    for (const [sector, name] of [["clothing", "Boutique"], ["bar_restaurant", "Bar"], ["pharmacy", "Pharmacie"]] as const) {
+      ids.push((await createActivity(ownerH, { sector, name, withDefaultCategories: false })).id);
+    }
+    const page = await billingPage(ownerH);
+    expect(page.activityCount).toBe(3);
+    // 3 activities → Solo and Duo too small, Illimité suggested.
+    expect(page.offers.filter((o) => o.tooSmall).map((o) => o.plan)).toEqual(["pro", "duo"]);
+    expect(page.suggestedPlan).toBe("enterprise");
+    await expect(startCheckout(ownerH, { plan: "duo", months: 1, currency: "USD" })).rejects.toMatchObject({ status: 400, code: "PLAN_TOO_SMALL" });
+  });
+
+  it("on Solo (paid): a 2nd active activity is refused with a clear message", async () => {
+    await updateActivity(ownerH, ids[1]!, { isActive: false });
+    await updateActivity(ownerH, ids[2]!, { isActive: false });
+    await q(`UPDATE subscriptions SET status = 'active', plan = 'pro' WHERE org_id = $1`, [orgId]);
+    const err = await createActivity(ownerH, { sector: "salon", name: "Salon" }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 403, code: "PLAN_ACTIVITY_LIMIT" });
+    expect((err as Error).message).toMatch(/formule Solo permet 1 activité.*formule Duo \(10 \$\/mois\)/);
+    // Switching a deactivated one back on is the same as adding one.
+    await expect(updateActivity(ownerH, ids[1]!, { isActive: true })).rejects.toMatchObject({ code: "PLAN_ACTIVITY_LIMIT" });
+    // Renaming / deactivating stays possible.
+    await expect(updateActivity(ownerH, ids[0]!, { name: "Ma boutique" })).resolves.toBeTruthy();
+    const page = await billingPage(ownerH);
+    expect(page.suggestedPlan).toBe("pro");
+    expect(page.offers.find((o) => o.plan === "pro")).toMatchObject({ current: true, tooSmall: false });
+  });
+
+  it("on Duo: 2 activities OK, the 3rd refused (Illimité suggested); Illimité: no limit", async () => {
+    await q(`UPDATE subscriptions SET plan = 'duo' WHERE org_id = $1`, [orgId]);
+    await expect(updateActivity(ownerH, ids[1]!, { isActive: true })).resolves.toBeTruthy();
+    const err = await updateActivity(ownerH, ids[2]!, { isActive: true }).catch((e: unknown) => e);
+    expect((err as Error).message).toMatch(/formule Duo permet 2 activités.*formule Illimité \(25 \$\/mois\)/);
+    await q(`UPDATE subscriptions SET plan = 'enterprise' WHERE org_id = $1`, [orgId]);
+    await expect(updateActivity(ownerH, ids[2]!, { isActive: true })).resolves.toBeTruthy();
+    await expect(createActivity(ownerH, { sector: "salon", name: "Salon" })).resolves.toBeTruthy();
+  });
+
+  it("limitMessage suggests the plan that really fits", async () => {
+    const { settings } = await readCrmSettings(getAuthDb());
+    expect(limitMessage("Solo", 1, settings, 3)).toMatch(/formule Illimité/);
+    expect(limitMessage("Solo", 1, settings, 2)).toMatch(/formule Duo/);
+  });
+
+  it("a brand-new business gets its 15-day trial as soon as it opens the app", async () => {
+    const h = await signup("Chantal", "chantal@shop.cd");
+    const org = (await runOnboarding(h, { name: "Boutique C", slug: "shop-c", sector: "boutique", baseCurrency: "USD", firstBranchName: "Centre" })).orgId;
+    const me = await getMe(h);
+    const [sub] = await q(`SELECT plan, status, current_period_end, current_period_start FROM subscriptions WHERE org_id = $1`, [org]);
+    expect(sub).toMatchObject({ plan: "enterprise", status: "trialing" });
+    const days = (new Date(sub.current_period_end).getTime() - new Date(sub.current_period_start).getTime()) / DAY;
+    expect(days).toBe(15);
+    const [o] = await q(`SELECT billing_lock_at FROM organizations WHERE id = $1`, [org]);
+    expect(o.billing_lock_at).not.toBeNull(); // read-only date known from day one
+    expect(me.access?.supportPhone).toBe("+243 970 000 000");
   });
 });

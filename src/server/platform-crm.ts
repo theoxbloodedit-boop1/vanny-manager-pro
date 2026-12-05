@@ -56,6 +56,7 @@ import {
   crmSettingsSchema,
   planCatalog,
   planFor,
+  PLAN_CODES,
   readCrmSettings,
   SETTINGS_KEY,
   type CrmSettings,
@@ -853,7 +854,7 @@ export async function crmOverview(headers: Headers, rawDays: unknown): Promise<C
 
   // Revenue + distributions.
   let mrrUsd = 0, trialPipelineUsd = 0, overdueUsd = 0, payingClients = 0;
-  const plans: Record<string, number> = { free: 0, pro: 0, enterprise: 0 };
+  const plans: Record<string, number> = { free: 0, pro: 0, duo: 0, enterprise: 0 };
   const statuses: Record<EffectiveStatus, number> = {
     trialing: 0, trial_expired: 0, active: 0, renewal_due: 0, past_due: 0, canceled: 0, suspended: 0,
   };
@@ -1073,7 +1074,7 @@ const recordPaymentBody = z.object({
   months: z.number().int().min(1).max(24),
   paidAt: z.string().datetime({ offset: true }).optional(),
   note: z.string().trim().max(500).optional(),
-  plan: z.enum(["free", "pro", "enterprise"]).optional(),
+  plan: z.enum(PLAN_CODES).optional(),
   /** Also lift a MANUAL sanction (read-only / suspension) of this client. */
   liftSanction: z.boolean().optional(),
 });
@@ -1105,6 +1106,18 @@ export interface SubscriptionPaymentInput {
   note: string | null;
   plan?: PlanCode | undefined;
   now: Date;
+}
+
+/**
+ * Make sure ONE organization has its subscription (free trial) and its
+ * automatic read-only date, without waiting for the console to be opened.
+ * Called from /api/me; cheap when the subscription already exists.
+ */
+export async function ensureOrgBilling(db: AuthDb, orgId: string): Promise<void> {
+  const [has] = await db.select({ id: subscriptions.id }).from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1);
+  if (has) return;
+  const { settings } = await readCrmSettings(db);
+  if ((await ensureSubscriptions(db, settings)) > 0) await syncBillingLocks(db, settings.graceDays);
 }
 
 /**

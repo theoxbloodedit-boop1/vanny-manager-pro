@@ -185,7 +185,7 @@ export async function sendPush(orgId: string, userIds: string[], payload: PushPa
   if (!pushConfigured()) return 0;
   const webpush = (await import("web-push")).default;
   webpush.setVapidDetails(
-    process.env.VAPID_SUBJECT || "mailto:support@vanny.app",
+    process.env.VAPID_SUBJECT || "mailto:vannymanagerpro@gmail.com",
     process.env.VAPID_PUBLIC_KEY!,
     process.env.VAPID_PRIVATE_KEY!,
   );

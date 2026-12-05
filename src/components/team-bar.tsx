@@ -16,8 +16,10 @@ import {
   WifiOff,
   X,
   type LucideIcon,
+  LifeBuoy,
 } from "lucide-react";
 import Link from "next/link";
+import { OFFICIAL_WHATSAPP, whatsappLink } from "@/lib/contact";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getJson, postJson } from "@/lib/http-client";
@@ -380,10 +382,40 @@ export function ChatButton({ compact = false }: { compact?: boolean }) {
   );
 }
 
-/** Bell + chat, side by side. */
+/**
+ * B5 — « Aide » : opens WhatsApp with the VANNY team, message pre-filled.
+ * Number from the console (public /api/public/support), official number as
+ * fallback, so the button always works.
+ */
+export function HelpButton({ compact = false }: { compact?: boolean }) {
+  const support = useQuery({
+    queryKey: ["public-support"],
+    queryFn: () => getJson<{ supportPhone?: string }>("/api/public/support"),
+    staleTime: 3_600_000,
+    retry: false,
+  });
+  const phone = support.data?.supportPhone?.trim() || OFFICIAL_WHATSAPP;
+  const href = whatsappLink(phone, "Bonjour VANNY, j’ai besoin d’aide avec l’application.") ?? "#";
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className={`flex items-center justify-center gap-1.5 rounded-control border border-success/40 bg-success-soft px-2.5 text-xs font-extrabold text-success transition-colors hover:bg-success/15 ${compact ? "h-9" : "h-10"}`}
+      aria-label="Aide : écrire à l’équipe VANNY sur WhatsApp"
+      data-testid="help-button"
+    >
+      <LifeBuoy className="size-4" aria-hidden />
+      Aide
+    </a>
+  );
+}
+
+/** Help + chat + bell, side by side. */
 export function TeamBar({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex items-center gap-2">
+      <HelpButton compact={compact} />
       <ChatButton compact={compact} />
       <NotificationBell compact={compact} />
     </div>

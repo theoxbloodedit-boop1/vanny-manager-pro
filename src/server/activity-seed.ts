@@ -5,6 +5,7 @@ import { activityLog } from "../db/schema/sections";
 import { SECTOR_TEMPLATES, type Sector } from "../lib/catalog-templates";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
+import { assertCanAddActivity } from "./plan-limits";
 
 /**
  * Create an activity (métier) with the default categories of its sector.
@@ -24,6 +25,8 @@ export async function insertActivityWithCategories(
     .where(sql`lower(${activities.name}) = lower(${name})`)
     .limit(1);
   if (dup.length > 0) throw new ApiError(409, "ACTIVITY_EXISTS", "Une activité porte déjà ce nom.");
+  // Pricing: Solo = 1 activité, Duo = 2, Illimité = no limit (not during the trial).
+  await assertCanAddActivity(db, args.orgId);
   const [{ n }] = (await db.select({ n: sql<number>`count(*)::int` }).from(activities)) as [{ n: number }];
   const id = uuidv7();
   await db.insert(activities).values({ id, orgId: args.orgId, sector: args.sector, name, sortOrder: Number(n) });

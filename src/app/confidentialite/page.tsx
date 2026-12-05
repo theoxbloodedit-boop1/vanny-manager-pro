@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { LegalPage, Section } from "@/components/legal-page";
 import { LEGAL } from "@/lib/legal";
+import { whatsappLink } from "@/lib/contact";
 
 export const metadata: Metadata = {
   title: "Confidentialité",
@@ -130,7 +131,11 @@ export default function ConfidentialitePage() {
 
       <Section n={11} title="Nous contacter">
         <p>
-          Sur WhatsApp au numéro VANNY indiqué dans l’application, ou par email :{" "}
+          Sur WhatsApp au{" "}
+          <a href={whatsappLink(LEGAL.contactWhatsApp) ?? "#"} className="font-semibold text-primary underline">
+            {LEGAL.contactWhatsApp}
+          </a>
+          , ou par email :{" "}
           <a href={`mailto:${LEGAL.contactEmail}`} className="font-semibold text-primary underline">
             {LEGAL.contactEmail}
           </a>

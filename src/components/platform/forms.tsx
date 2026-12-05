@@ -124,8 +124,9 @@ export function PaymentForm({
         <FormField label="Plan">
           <select className={inputCls} value={plan} onChange={(e) => setPlan(e.target.value)}>
             <option value="">Inchangé</option>
-            <option value="pro">Pro</option>
-            <option value="enterprise">Entreprise</option>
+            <option value="pro">Solo (1 activité)</option>
+            <option value="duo">Duo (2 activités)</option>
+            <option value="enterprise">Illimité</option>
             <option value="free">Gratuit</option>
           </select>
         </FormField>
@@ -249,8 +250,9 @@ export function SubscriptionForm({
         <FormField label="Plan">
           <select className={inputCls} value={plan} onChange={(e) => setPlan(e.target.value)}>
             <option value="free">Gratuit</option>
-            <option value="pro">Pro</option>
-            <option value="enterprise">Entreprise</option>
+            <option value="pro">Solo (1 activité)</option>
+            <option value="duo">Duo (2 activités)</option>
+            <option value="enterprise">Illimité</option>
           </select>
         </FormField>
         <FormField label="Statut">
@@ -591,8 +593,9 @@ export function ReverseForm({ payment, onDone, onCancel }: { payment: PaymentRow
 
 const PLAN_ROWS = [
   ["free", "Gratuit"],
-  ["pro", "Pro"],
-  ["enterprise", "Entreprise"],
+  ["pro", "Solo (1 activité)"],
+  ["duo", "Duo (2 activités)"],
+  ["enterprise", "Illimité"],
 ] as const;
 
 export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDone: () => void }) {

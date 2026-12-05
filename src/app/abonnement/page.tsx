@@ -16,9 +16,11 @@ type Currency = "USD" | "CDF";
 type Status = "creating" | "pending" | "paid" | "expired" | "cancelled" | "failed" | "review";
 
 interface Offer {
-  plan: "pro" | "enterprise";
+  plan: "pro" | "duo" | "enterprise";
   label: string;
-  seats: number;
+  tagline: string;
+  maxActivities: number | null;
+  tooSmall: boolean;
   monthly: Partial<Record<Currency, number>>;
   current: boolean;
 }
@@ -37,8 +39,10 @@ interface BillingPage {
   enabled: boolean;
   unavailable: null | "not_configured" | "org_sanctioned";
   sandbox: boolean;
-  subscription: null | { plan: string; planLabel: string; status: string; periodEnd: string; expired: boolean };
+  subscription: null | { plan: string; planLabel: string; status: string; periodEnd: string; expired: boolean; trialing: boolean };
   offers: Offer[];
+  activityCount: number;
+  suggestedPlan: Offer["plan"];
   months: number[];
   checkouts: CheckoutView[];
   supportPhone: string;
@@ -208,9 +212,7 @@ function Box({ tone, title, icon, children }: { tone: "neutral" | "success" | "d
 
 function PayForm({ page }: { page: BillingPage }) {
   const offers = page.offers;
-  const [plan, setPlan] = useState<Offer["plan"] | undefined>(
-    () => (offers.find((o) => o.current) ?? offers.find((o) => o.plan === "pro") ?? offers[0])?.plan,
-  );
+  const [plan, setPlan] = useState<Offer["plan"] | undefined>(() => page.suggestedPlan ?? offers.find((o) => !o.tooSmall)?.plan);
   const offer = offers.find((o) => o.plan === plan);
   const currencies = useMemo(() => (offer ? (["USD", "CDF"] as const).filter((c) => (offer.monthly[c] ?? 0) > 0) : []), [offer]);
   const [currency, setCurrency] = useState<Currency>("USD");
@@ -241,11 +243,15 @@ function PayForm({ page }: { page: BillingPage }) {
         <section className="rounded-card border border-border bg-background p-4 text-sm">
           <p className="text-muted-foreground">Votre abonnement</p>
           <p className="text-base font-extrabold">
-            {sub.status === "trialing" ? "Essai gratuit" : sub.planLabel}
+            {sub.trialing ? "Essai gratuit" : `Formule ${sub.planLabel}`}
             {" · "}
             {sub.expired ? `expiré le ${day(sub.periodEnd)}` : `jusqu’au ${day(sub.periodEnd)}`}
           </p>
-          <p className="mt-1 text-xs text-muted-foreground">Le temps payé s’ajoute à la fin de votre abonnement : vous ne perdez aucun jour.</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {sub.trialing
+              ? "Payez avant la fin de l’essai pour continuer sans interruption. Le temps payé s’ajoute à la suite."
+              : "Le temps payé s’ajoute à la fin de votre abonnement : vous ne perdez aucun jour."}
+          </p>
         </section>
       )}
 
@@ -288,6 +294,9 @@ function PayForm({ page }: { page: BillingPage }) {
           {offers.length > 1 && (
             <fieldset className="space-y-2">
               <legend className="mb-1 text-sm font-bold">1. Choisissez votre formule</legend>
+              <p className="text-xs text-muted-foreground">
+                Une activité = un métier (boutique, bar, pharmacie…). Vous en avez <b>{page.activityCount || 1}</b>.
+              </p>
               {offers.map((o) => {
                 const price = o.monthly.USD ?? o.monthly.CDF ?? 0;
                 const c: Currency = o.monthly.USD ? "USD" : "CDF";
@@ -296,17 +305,20 @@ function PayForm({ page }: { page: BillingPage }) {
                   <button
                     key={o.plan}
                     type="button"
+                    disabled={o.tooSmall}
                     onClick={() => setPlan(o.plan)}
                     aria-pressed={selected}
-                    className={`flex min-h-14 w-full items-center justify-between gap-3 rounded-card border-2 px-4 py-3 text-left ${
+                    className={`flex min-h-16 w-full items-center justify-between gap-3 rounded-card border-2 px-4 py-3 text-left disabled:cursor-not-allowed disabled:opacity-50 ${
                       selected ? "border-primary bg-primary-soft" : "border-border bg-background"
                     }`}
                   >
                     <span>
                       <span className="block text-base font-extrabold">
-                        {o.label} {o.current && <span className="text-xs font-bold text-primary">(actuel)</span>}
+                        {o.label} {o.current && <span className="text-xs font-bold text-primary">(actuelle)</span>}
                       </span>
-                      <span className="text-xs text-muted-foreground">Jusqu’à {o.seats} utilisateurs</span>
+                      <span className="text-xs text-muted-foreground">
+                        {o.tooSmall ? `Vous avez ${page.activityCount} activités : trop petit` : o.tagline}
+                      </span>
                     </span>
                     <span className="text-sm font-bold">{money(price, c)} / mois</span>
                   </button>

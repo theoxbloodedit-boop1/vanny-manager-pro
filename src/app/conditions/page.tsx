@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { LegalPage, Section } from "@/components/legal-page";
 import { LEGAL } from "@/lib/legal";
+import { whatsappLink } from "@/lib/contact";
 
 export const metadata: Metadata = {
   title: "Conditions d’utilisation",
@@ -60,12 +61,17 @@ export default function ConditionsPage() {
 
       <Section n={4} title="Prix et paiement">
         <ul className="list-disc space-y-1 pl-5">
-          <li>Les formules et leurs prix sont indiqués dans l’application ou par l’équipe VANNY.</li>
-          <li>Une période d’essai gratuite peut être offerte ; sa durée vous est indiquée.</li>
           <li>
-            Le paiement se fait selon les instructions affichées (par exemple Mobile Money). Le prix
-            est fixé dans la monnaie indiquée (USD ou FC).
+            Les formules et leurs prix sont indiqués sur la page{" "}
+            <Link href="/tarifs" className="font-semibold text-primary underline">Tarifs</Link> et dans l’application.
           </li>
+          <li>Chaque nouvelle entreprise a 15 jours d’essai gratuit, sans engagement et sans paiement à l’avance.</li>
+          <li>
+            Le paiement se fait dans l’application par Mobile Money (M-Pesa, Airtel Money, Orange Money) ou
+            par carte, via notre partenaire de paiement, ou selon les instructions de l’équipe VANNY. Le prix
+            est fixé dans la monnaie choisie (USD ou FC), sans frais en plus.
+          </li>
+          <li>L’abonnement est sans engagement : vous payez le nombre de mois choisi, et vous arrêtez quand vous voulez.</li>
           <li>
             Sans paiement après la période de grâce indiquée, l’accès peut être limité. Vos données
             ne sont pas effacées pour autant : elles reviennent dès le paiement.
@@ -138,7 +144,11 @@ export default function ConditionsPage() {
 
       <Section n={11} title="Nous contacter">
         <p>
-          Sur WhatsApp au numéro VANNY indiqué dans l’application, ou par email :{" "}
+          Sur WhatsApp au{" "}
+          <a href={whatsappLink(LEGAL.contactWhatsApp) ?? "#"} className="font-semibold text-primary underline">
+            {LEGAL.contactWhatsApp}
+          </a>
+          , ou par email :{" "}
           <a href={`mailto:${LEGAL.contactEmail}`} className="font-semibold text-primary underline">
             {LEGAL.contactEmail}
           </a>
