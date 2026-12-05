@@ -54,8 +54,24 @@ export function resolveTrustedOrigins(
     const value = (env[key] ?? "").trim().replace(/\/+$/, "");
     if (value.length > 0) origins.add(value);
   }
+  // In production, every public address of VANNY must allow sign-in — not
+  // only the one in APP_PRODUCTION_URL. Hit in prod 2026-12-04: sign-in from
+  // www.vannymanagerpro.space failed with « Invalid origin » because
+  // APP_PRODUCTION_URL still held the vercel.app alias.
+  if (env.VERCEL_ENV === "production") {
+    const projectDomain = (env.VERCEL_PROJECT_PRODUCTION_URL ?? "").trim();
+    if (projectDomain.length > 0) origins.add(`https://${projectDomain.replace(/^https?:\/\//, "")}`);
+    for (const o of OFFICIAL_PUBLIC_ORIGINS) origins.add(o);
+  }
   return [...origins];
 }
+
+/** VANNY's own public addresses (custom domain + Vercel alias). */
+export const OFFICIAL_PUBLIC_ORIGINS = [
+  "https://www.vannymanagerpro.space",
+  "https://vannymanagerpro.space",
+  "https://vanny-manager-pro.vercel.app",
+] as const;
 
 /**
  * The PUBLIC origin used in links we hand to people (reset links in emails,
