@@ -161,7 +161,8 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         productId: salesItems.productId,
         name: salesItems.name,
         currency: sales.currency,
-        qty: sql<number>`sum(${salesItems.qty})::int`,
+        // 0022: decimal lines (1.5 kg) count their exact quantity.
+        qty: sql<number>`sum(coalesce(${salesItems.qtyDecimal}, ${salesItems.qty}::numeric))::float8`,
         revenue: sql<number>`sum(${salesItems.totalMinor})::bigint`,
       })
       .from(salesItems)
@@ -188,7 +189,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         currency: sales.currency,
         cost: sql<number>`sum(case
           when ${salesItems.unitCostMinor} is not null and ${salesItems.costCurrency} = ${sales.currency}
-          then ${salesItems.qty} * ${salesItems.unitCostMinor}
+          then coalesce(${salesItems.lineCostMinor}, ${salesItems.qty} * ${salesItems.unitCostMinor})
           else 0 end)::bigint`,
         missingCostCount: sql<number>`sum(case
           when ${salesItems.productId} is null
@@ -257,8 +258,9 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
     // ---- Valeur du stock (qty × coût d'achat par devise) -----------------
     const stockValueRow = await db.execute(sql`
       select
-        coalesce(sum(case when p.cost_usd_minor is not null then bs.qty * p.cost_usd_minor else 0 end), 0)::bigint as usd,
-        coalesce(sum(case when p.cost_cdf_minor is not null then bs.qty * p.cost_cdf_minor else 0 end), 0)::bigint as cdf
+        -- 0022: stock is in BASE units; cost is per SALE unit (= unit_factor base units).
+        coalesce(round(sum(case when p.cost_usd_minor is not null then bs.qty * p.cost_usd_minor::numeric / p.unit_factor else 0 end)), 0)::bigint as usd,
+        coalesce(round(sum(case when p.cost_cdf_minor is not null then bs.qty * p.cost_cdf_minor::numeric / p.unit_factor else 0 end)), 0)::bigint as cdf
       from branch_stock bs
       join products p on p.id = bs.product_id
       where bs.org_id = ${orgId}

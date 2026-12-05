@@ -5,6 +5,7 @@ import { cashRegisters, cashSessions } from "../db/schema/cash";
 import { sales } from "../db/schema/sales";
 import { receivablePayments } from "../db/schema/receivables";
 import { activityLog } from "../db/schema/sections";
+import { money, notifySafe, SUPERVISORS } from "./notifications";
 import { members } from "../db/schema/auth";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
@@ -70,6 +71,15 @@ export async function closeCashSession(headers: Headers, sessionId: string, raw:
     const varianceMinor = body.countedMinor - expectedMinor;
     await db.update(cashSessions).set({ status: "closed", closedAt: new Date(), expectedMinor, countedMinor: body.countedMinor, varianceMinor, note: body.note ?? session.note }).where(eq(cashSessions.id, session.id));
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Caisse fermée", detail: { sessionId, expectedMinor, countedMinor: body.countedMinor, varianceMinor, currency: session.currency } });
+    if (varianceMinor !== 0) {
+      await notifySafe(db, {
+        orgId, type: "cash.variance",
+        title: `Écart de caisse : ${varianceMinor > 0 ? "+" : "−"}${money(Math.abs(varianceMinor), session.currency)}`,
+        body: `Attendu ${money(expectedMinor, session.currency)}, compté ${money(body.countedMinor, session.currency)}.${body.note ? ` Note : ${body.note}` : ""}`,
+        link: "/admin?section=cash",
+        permission: SUPERVISORS, branchId: session.branchId, excludeUserId: userId,
+      });
+    }
     return { expectedMinor, countedMinor: body.countedMinor, varianceMinor };
   });
 }

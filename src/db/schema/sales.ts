@@ -4,6 +4,7 @@ import {
   text,
   bigint,
   integer,
+  numeric,
   boolean,
   timestamp,
   index,
@@ -149,6 +150,15 @@ export const salesItems = pgTable(
     unitCostMinor: bigint("unit_cost_minor", { mode: "number" }),
     costCurrency: text("cost_currency"),
     totalMinor: bigint("total_minor", { mode: "number" }).notNull(),
+    // 0022 — exact quantities for decimal/packaged sales (NULL on legacy rows).
+    /** Quantity as typed, up to 3 decimals (1.235 kg). NULL = integer `qty`. */
+    qtyDecimal: numeric("qty_decimal", { precision: 14, scale: 3 }),
+    /** Quantity in the product's BASE unit (what left the stock). */
+    qtyBase: bigint("qty_base", { mode: "number" }),
+    unitLabel: text("unit_label"),
+    packagingId: uuid("packaging_id"),
+    /** Exact line cost (decimal qty, packaging, recipe theoretical cost). */
+    lineCostMinor: bigint("line_cost_minor", { mode: "number" }),
   },
   (t) => [
     index("sales_items_sale_idx").on(t.saleId),

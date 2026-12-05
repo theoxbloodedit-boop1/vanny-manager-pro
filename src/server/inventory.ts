@@ -21,30 +21,59 @@ import { desc, eq, sql } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb, type TenantDb } from "../db/tenant";
 import { branches } from "../db/schema/org";
-import { products, stockMovements } from "../db/schema/catalog";
+import { branchProductSettings, productBatches, productVariants, products, stockMovements } from "../db/schema/catalog";
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
+import { milliToBase, toMilli } from "../lib/catalog-units";
+import {
+  assertBatchOf,
+  assertPackagingOf,
+  assertVariantOf,
+  loadStockProduct,
+  scopedQty,
+  type StockProduct,
+  type StockScope,
+} from "./stock-scope";
 
 // ---------------------------------------------------------------------------
 // Schemas
 // ---------------------------------------------------------------------------
 
+/** Quantity: integer (legacy) or up to 3 decimals for divisible units (0022). */
+const qtySchema = z.union([
+  z.number().positive().max(1_000_000),
+  z.string().trim().min(1).max(20),
+]);
+
+/** Outgoing movement types that always need a reason (ADR-0004). */
+const OUT_TYPES = ["loss", "breakage", "expiry"] as const;
+
 export const movementBody = z
   .object({
-    type: z.enum(["purchase", "adjustment"]),
+    type: z.enum(["purchase", "adjustment", "loss", "breakage", "expiry"]),
     branchId: z.string().uuid(),
     productId: z.string().uuid(),
-    /** Units moved (positive). The sign is derived from the type. */
-    qty: z.number().int().min(1).max(1_000_000),
+    /** Units moved (positive), in SALE units — or packagings when packagingId is set. */
+    qty: qtySchema,
     /** For adjustment: which way the stock moves. */
     direction: z.enum(["in", "out"]).optional(),
     reference: z.string().min(1).max(120).optional(),
     reason: z.string().min(3).max(500).optional(),
+    /** 0022 — variant scope (mandatory for `variant` items). */
+    variantId: z.string().uuid().optional(),
+    /** 0022 — lot scope (mandatory for `batch` items). */
+    batchId: z.string().uuid().optional(),
+    /** 0022 — quantity expressed in this packaging (1 casier = 20). */
+    packagingId: z.string().uuid().optional(),
   })
   .refine((b) => b.type !== "adjustment" || b.reason !== undefined, {
     message: "Un motif est obligatoire pour un ajustement (ADR-0004).",
+    path: ["reason"],
+  })
+  .refine((b) => !(OUT_TYPES as readonly string[]).includes(b.type) || b.reason !== undefined, {
+    message: "Un motif est obligatoire pour une perte, une casse ou un retrait de lot périmé.",
     path: ["reason"],
   })
   .refine((b) => b.type !== "adjustment" || b.direction !== undefined, {
@@ -55,7 +84,9 @@ export const movementBody = z
 const transferItem = z
   .object({
     productId: z.string().uuid(),
-    qty: z.number().int().min(1).max(1_000_000),
+    qty: qtySchema,
+    variantId: z.string().uuid().optional(),
+    batchId: z.string().uuid().optional(),
   })
   .strict();
 
@@ -91,7 +122,7 @@ export async function currentQty(
 ): Promise<number> {
   // org_id filter is defense-in-depth on top of the tenant RLS scope.
   const { rows } = await db.execute(sql`
-      select coalesce(sum(sm.qty_delta), 0)::int as qty
+      select coalesce(sum(sm.qty_delta), 0)::bigint as qty
       from stock_movements sm
       where sm.org_id = ${orgId}
         and sm.branch_id = ${branchId}
@@ -121,14 +152,18 @@ async function assertBranch(db: TenantDb, branchId: string): Promise<void> {
   if (rows.length === 0) throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
 }
 
-/** A `kind = service` product never moves stock (ADR-0018 D4). */
-async function assertIsGoods(db: TenantDb, productId: string): Promise<void> {
-  const [product] = await db
-    .select({ kind: products.kind })
-    .from(products)
-    .where(eq(products.id, productId))
-    .limit(1);
-  if (!product) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
+/**
+ * A `kind = service` product never moves stock (ADR-0018 D4); a recipe item
+ * (dish) has no own stock either — its ingredients do (0022).
+ */
+async function assertIsGoods(db: TenantDb, productId: string, orgId?: string): Promise<StockProduct> {
+  const product = orgId
+    ? await loadStockProduct(db, orgId, productId)
+    : await (async () => {
+        const [row] = await db.select({ orgId: products.orgId }).from(products).where(eq(products.id, productId)).limit(1);
+        if (!row) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
+        return loadStockProduct(db, row.orgId, productId);
+      })();
   if (product.kind === "service") {
     throw new ApiError(
       409,
@@ -136,6 +171,73 @@ async function assertIsGoods(db: TenantDb, productId: string): Promise<void> {
       "Les services ne touchent pas le stock — enregistrez la vente sans quantité.",
     );
   }
+  if (product.itemType === "recipe") {
+    throw new ApiError(
+      409,
+      "RECIPE_NO_STOCK",
+      "Un plat n’a pas de stock propre : réceptionnez ses ingrédients.",
+    );
+  }
+  return product;
+}
+
+/**
+ * 0022 — resolve the stock scope of a movement from the item type:
+ * `variant` items move per variant, `batch` items per lot, everything else
+ * (and every legacy product) at product level — exactly as before.
+ */
+async function resolveScope(
+  db: TenantDb,
+  orgId: string,
+  product: StockProduct,
+  input: { variantId?: string | undefined; batchId?: string | undefined },
+): Promise<{ scope: StockScope; variantId: string | null; batchId: string | null }> {
+  if (input.variantId) await assertVariantOf(db, orgId, product.id, input.variantId);
+  if (product.itemType === "variant") {
+    if (!input.variantId) {
+      throw new ApiError(400, "VARIANT_REQUIRED", `Choisissez la variante de « ${product.name} » (taille, couleur…).`);
+    }
+    return { scope: { kind: "variant", variantId: input.variantId }, variantId: input.variantId, batchId: null };
+  }
+  if (product.itemType === "batch") {
+    if (!input.batchId) {
+      throw new ApiError(
+        400,
+        "BATCH_REQUIRED",
+        `Choisissez le lot de « ${product.name} » (un nouveau lot s’enregistre par une réception).`,
+      );
+    }
+    await assertBatchOf(db, orgId, product.id, input.batchId);
+    return { scope: { kind: "batch", batchId: input.batchId }, variantId: input.variantId ?? null, batchId: input.batchId };
+  }
+  if (input.batchId) await assertBatchOf(db, orgId, product.id, input.batchId);
+  return { scope: { kind: "product" }, variantId: input.variantId ?? null, batchId: input.batchId ?? null };
+}
+
+/** Exact base-unit quantity (integer) from a typed quantity and a factor. */
+function baseQty(input: number | string, factor: number, unitLabel: string): number {
+  const milli = toMilli(input);
+  const base = milli === null ? null : milliToBase(milli, factor);
+  if (base === null) {
+    throw new ApiError(
+      400,
+      "INVALID_QTY",
+      `Quantité invalide pour l’unité « ${unitLabel} » (elle doit correspondre à un nombre entier d’unités de stock).`,
+    );
+  }
+  return base;
+}
+
+async function qtyInScope(
+  db: TenantDb,
+  orgId: string,
+  branchId: string,
+  productId: string,
+  scope: StockScope,
+): Promise<number> {
+  return scope.kind === "product"
+    ? currentQty(db, orgId, branchId, productId)
+    : scopedQty(db, orgId, branchId, productId, scope);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,27 +260,20 @@ export async function listStock(headers: Headers, query: URLSearchParams) {
       .from(branches);
     const branchName = new Map(branchRows.map((b) => [b.id, b.name]));
 
-    type Position = { branch_id: string; product_id: string; qty: number };
-    const { rows } = await db.execute(
-      branchId
-        ? sql`
-            select m.branch_id::text as branch_id,
-                   m.product_id::text as product_id,
-                   sum(m.qty_delta)::int as qty
-            from stock_movements m
-            where m.org_id = ${orgId}
-              and m.branch_id = ${branchId}
-            group by m.branch_id, m.product_id
-          `
-        : sql`
-            select m.branch_id::text as branch_id,
-                   m.product_id::text as product_id,
-                   sum(m.qty_delta)::int as qty
-            from stock_movements m
-            where m.org_id = ${orgId}
-            group by m.branch_id, m.product_id
-          `,
-    );
+    // 0022: `variant` items are positioned per variant; every other item
+    // (and every legacy product) per product — exactly as before.
+    type Position = { branch_id: string; product_id: string; variant_id: string | null; qty: number | string };
+    const { rows } = await db.execute(sql`
+      select m.branch_id::text as branch_id,
+             m.product_id::text as product_id,
+             (case when p.item_type = 'variant' then m.variant_id end)::text as variant_id,
+             sum(m.qty_delta)::bigint as qty
+      from stock_movements m
+      join products p on p.id = m.product_id
+      where m.org_id = ${orgId}
+        ${branchId ? sql`and m.branch_id = ${branchId}` : sql``}
+      group by m.branch_id, m.product_id, (case when p.item_type = 'variant' then m.variant_id end)
+    `);
     const pos = rows as Position[];
 
     const productIds = [...new Set(pos.map((p) => p.product_id))];
@@ -190,6 +285,10 @@ export async function listStock(headers: Headers, query: URLSearchParams) {
               name: products.name,
               sku: products.sku,
               unit: products.unit,
+              baseUnit: products.baseUnit,
+              unitFactor: products.unitFactor,
+              itemType: products.itemType,
+              activityId: products.activityId,
               threshold: products.lowStockThreshold,
             })
             .from(products)
@@ -201,21 +300,64 @@ export async function listStock(headers: Headers, query: URLSearchParams) {
             )
         : [];
     const byProduct = new Map(productRows.map((p) => [p.id, p]));
+    const variantIds = [...new Set(pos.map((p) => p.variant_id).filter((v): v is string => Boolean(v)))];
+    const variantRows =
+      variantIds.length > 0
+        ? await db
+            .select({ id: productVariants.id, name: productVariants.name, threshold: productVariants.lowStockThreshold })
+            .from(productVariants)
+            .where(sql`${productVariants.id} in (${sql.join(variantIds.map((id) => sql`${id}`), sql`, `)})`)
+        : [];
+    const byVariant = new Map(variantRows.map((v) => [v.id, v]));
+    const settingRows = productIds.length > 0
+      ? await db
+          .select({ branchId: branchProductSettings.branchId, productId: branchProductSettings.productId, threshold: branchProductSettings.lowStockThreshold })
+          .from(branchProductSettings)
+      : [];
+    const branchThreshold = new Map(settingRows.map((r) => [`${r.branchId}:${r.productId}`, r.threshold]));
+    // Lots with expired/blocked stock, per (branch, product) — pharmacy alert.
+    const { rows: lotRows } = await db.execute(sql`
+      select sm.branch_id::text as branch_id, sm.product_id::text as product_id,
+             coalesce(sum(sm.qty_delta) filter (where b.blocked_at is not null or (b.expires_on is not null and b.expires_on < current_date)), 0)::bigint as unusable
+      from stock_movements sm join product_batches b on b.id = sm.batch_id
+      where sm.org_id = ${orgId}
+      group by sm.branch_id, sm.product_id
+    `);
+    const unusableBy = new Map(
+      (lotRows as Array<{ branch_id: string; product_id: string; unusable: string | number }>).map((r) => [
+        `${r.branch_id}:${r.product_id}`,
+        Number(r.unusable),
+      ]),
+    );
 
     return pos
       .map((p) => {
         const product = byProduct.get(p.product_id);
         if (!product) return null;
-        const lowStock = product.threshold !== null && p.qty < product.threshold;
+        const variant = p.variant_id ? byVariant.get(p.variant_id) : undefined;
+        const qtyBase = Number(p.qty);
+        const factor = product.unitFactor || 1;
+        const qty = factor > 1 ? Math.round((qtyBase / factor) * 1000) / 1000 : qtyBase;
+        const override = branchThreshold.get(`${p.branch_id}:${p.product_id}`);
+        const threshold = override ?? variant?.threshold ?? product.threshold;
+        const lowStock = threshold !== null && threshold !== undefined && qty < threshold;
         return {
           branchId: p.branch_id,
           branchName: branchName.get(p.branch_id) ?? "—",
           productId: p.product_id,
-          productName: product.name,
+          productName: variant ? `${product.name} · ${variant.name}` : product.name,
+          variantId: p.variant_id,
+          variantName: variant?.name ?? null,
           sku: product.sku,
           unit: product.unit,
-          qty: p.qty,
-          lowStockThreshold: product.threshold,
+          baseUnit: product.baseUnit,
+          unitFactor: factor,
+          itemType: product.itemType,
+          activityId: product.activityId,
+          qty,
+          qtyBase,
+          unusableQtyBase: unusableBy.get(`${p.branch_id}:${p.product_id}`) ?? 0,
+          lowStockThreshold: threshold ?? null,
           lowStock,
         };
       })
@@ -248,10 +390,17 @@ export async function listMovements(headers: Headers, query: URLSearchParams) {
         branchName: sql<string>`${branches.name}`,
         productName: sql<string>`${products.name}`,
         sku: sql<string | null>`${products.sku}`,
+        // 0022 — variant / lot / unit context of each movement.
+        variantName: sql<string | null>`${productVariants.name}`,
+        lotNumber: sql<string | null>`${productBatches.lotNumber}`,
+        unit: sql<string | null>`${products.unit}`,
+        unitFactor: sql<number | null>`${products.unitFactor}`,
       })
       .from(stockMovements)
       .leftJoin(branches, eq(stockMovements.branchId, branches.id))
       .leftJoin(products, eq(stockMovements.productId, products.id))
+      .leftJoin(productVariants, eq(stockMovements.variantId, productVariants.id))
+      .leftJoin(productBatches, eq(stockMovements.batchId, productBatches.id))
       .where(branchId ? eq(stockMovements.branchId, branchId) : undefined)
       .orderBy(desc(stockMovements.createdAt))
       .limit(limit);
@@ -267,12 +416,6 @@ export async function recordMovement(headers: Headers, raw: unknown) {
   const body = movementBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
   const id = uuidv7();
-  const delta =
-    body.type === "purchase"
-      ? body.qty
-      : body.direction === "in"
-        ? body.qty
-        : -body.qty;
 
   return withTenantDb(orgId, async (db) => {
     await authorize(db, {
@@ -281,10 +424,17 @@ export async function recordMovement(headers: Headers, raw: unknown) {
       branchId: body.branchId,
     });
     await assertBranch(db, body.branchId);
-    await assertIsGoods(db, body.productId);
+    const product = await assertIsGoods(db, body.productId, orgId);
+    const { scope, variantId, batchId } = await resolveScope(db, orgId, product, body);
+    const packaging = body.packagingId
+      ? await assertPackagingOf(db, orgId, product.id, body.packagingId)
+      : null;
+    const qty = baseQty(body.qty, packaging?.factor ?? product.unitFactor, packaging?.label ?? product.unit);
+    const isIn = body.type === "purchase" || (body.type === "adjustment" && body.direction === "in");
+    const delta = isIn ? qty : -qty;
     await lockProduct(db, orgId, body.productId);
 
-    const before = await currentQty(db, orgId, body.branchId, body.productId);
+    const before = await qtyInScope(db, orgId, body.branchId, body.productId, scope);
     const after = before + delta;
     if (after < 0) {
       throw new ApiError(
@@ -301,6 +451,8 @@ export async function recordMovement(headers: Headers, raw: unknown) {
         orgId,
         branchId: body.branchId,
         productId: body.productId,
+        variantId,
+        batchId,
         type: body.type,
         qtyDelta: delta,
         reference: body.reference ?? null,
@@ -344,26 +496,40 @@ export async function transferStock(headers: Headers, raw: unknown) {
     await assertBranch(db, body.fromBranchId);
     await assertBranch(db, body.toBranchId);
     const seen = new Set<string>();
+    const resolved: Array<{
+      productId: string;
+      qty: number;
+      scope: StockScope;
+      variantId: string | null;
+      batchId: string | null;
+    }> = [];
     for (const item of body.items) {
-      if (seen.has(item.productId)) {
+      const key = `${item.productId}:${item.variantId ?? ""}:${item.batchId ?? ""}`;
+      if (seen.has(key)) {
         throw new ApiError(
           400,
           "DUPLICATE_ITEM",
           "Un produit apparaît deux fois dans le transfert.",
         );
       }
-      seen.add(item.productId);
-      await assertIsGoods(db, item.productId);
+      seen.add(key);
+      const product = await assertIsGoods(db, item.productId, orgId);
+      const r = await resolveScope(db, orgId, product, item);
+      resolved.push({
+        productId: item.productId,
+        qty: baseQty(item.qty, product.unitFactor, product.unit),
+        ...r,
+      });
     }
 
-    // Lock each product before reading its stock.
-    for (const item of body.items) {
-      await lockProduct(db, orgId, item.productId);
+    // Lock each product before reading its stock (sorted: no lock-order deadlock).
+    for (const pid of [...new Set(resolved.map((r) => r.productId))].sort()) {
+      await lockProduct(db, orgId, pid);
     }
 
-    // Stock at the origin must cover every item.
-    for (const item of body.items) {
-      const avail = await currentQty(db, orgId, body.fromBranchId, item.productId);
+    // Stock at the origin must cover every item (in its scope).
+    for (const item of resolved) {
+      const avail = await qtyInScope(db, orgId, body.fromBranchId, item.productId, item.scope);
       if (avail < item.qty) {
         throw new ApiError(
           409,
@@ -375,7 +541,7 @@ export async function transferStock(headers: Headers, raw: unknown) {
 
     // Both branches move together: one pair of rows per item.
     const written: string[] = [];
-    for (const item of body.items) {
+    for (const item of resolved) {
       const outId = uuidv7();
       const inId = uuidv7();
       await db.insert(stockMovements).values({
@@ -383,6 +549,8 @@ export async function transferStock(headers: Headers, raw: unknown) {
         orgId,
         branchId: body.fromBranchId,
         productId: item.productId,
+        variantId: item.variantId,
+        batchId: item.batchId,
         counterpartyBranchId: body.toBranchId,
         type: "transfer_out",
         qtyDelta: -item.qty,
@@ -395,6 +563,8 @@ export async function transferStock(headers: Headers, raw: unknown) {
         orgId,
         branchId: body.toBranchId,
         productId: item.productId,
+        variantId: item.variantId,
+        batchId: item.batchId,
         counterpartyBranchId: body.fromBranchId,
         type: "transfer_in",
         qtyDelta: item.qty,

@@ -21,10 +21,14 @@ import {
   productPrices,
   stockMovements,
   productVariants,
+  activities,
 } from "../db/schema/catalog";
+import { assertBarcodeFree } from "./stock-scope";
+import { packagingsFor, recordPriceHistory, variantStockMap } from "./catalog-engine";
+import { validateAttributes, type CatalogItemType, type Sector } from "../lib/catalog-templates";
 import { uuidv7 } from "../lib/uuid";
 import { computeMargin } from "../lib/money";
-import { ApiError } from "./errors";
+import { ApiError, isUniqueViolation } from "./errors";
 import { decodeStoredImage, validateImageDataUrl, type StoredImage } from "./images";
 import { activityLog } from "../db/schema/sections";
 import { requireActiveOrg } from "./members";
@@ -52,6 +56,8 @@ const priceMap = z
 
 const categoryBody = z.object({
   name: z.string().min(1).max(80),
+  /** 0022 — owning activity (omitted/null = shared by every activity). */
+  activityId: z.string().uuid().nullable().optional(),
   sortOrder: z.number().int().min(0).max(100_000).optional(),
   icon: z.string().min(1).max(40).nullable().optional(),
   color: z
@@ -64,6 +70,7 @@ const categoryBody = z.object({
 const categoryUpdateBody = z
   .object({
     name: z.string().min(1).max(80).optional(),
+    activityId: z.string().uuid().nullable().optional(),
     sortOrder: z.number().int().min(0).max(100_000).optional(),
     icon: z.string().min(1).max(40).nullable().optional(),
     color: z
@@ -108,6 +115,12 @@ const productUpdateBody = z
     taxFree: z.boolean().optional(),
     /** ADR-0022: product photo (data-URL or asset URL). */
     imageUrl: z.string().min(1).max(2_000_000).nullable().optional(),
+    /** 0022 — trade attributes, validated against the activity's template. */
+    attributes: z.record(z.string(), z.unknown()).optional(),
+    /** 0022 — move a product into an activity (or out of it with null). */
+    activityId: z.string().uuid().nullable().optional(),
+    /** 0022 — recipe items: consume ingredients when sold. */
+    consumeRecipe: z.boolean().optional(),
     /**
      * ADR-0018 D5: `number` = set that currency's price, `null` = remove it,
      * omitted = unchanged. The product may never end up with zero prices —
@@ -145,23 +158,36 @@ export async function createCategory(headers: Headers, raw: unknown) {
   const id = uuidv7();
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "categories.manage" });
+    if (body.activityId) {
+      const act = await db.select({ id: activities.id }).from(activities).where(eq(activities.id, body.activityId)).limit(1);
+      if (act.length === 0) throw new ApiError(400, "INVALID_ACTIVITY", "Activité inconnue.");
+    }
     try {
       await db.insert(categories).values({
         id,
         orgId,
+        activityId: body.activityId ?? null,
         name: body.name,
         sortOrder: body.sortOrder ?? 0,
         icon: body.icon ?? null,
         color: body.color ?? null,
       });
     } catch (e) {
-      if (String(e).includes("categories_org_name_uq")) {
+      if (isCategoryNameConflict(e)) {
         throw new ApiError(409, "CATEGORY_EXISTS", "Cette catégorie existe déjà.");
       }
       throw e;
     }
     return { id, name: body.name };
   });
+}
+
+/**
+ * Unique-name violation on categories. drizzle 0.45 wraps the pg error
+ * (DrizzleQueryError), so the constraint name lives in `e.cause`.
+ */
+function isCategoryNameConflict(e: unknown): boolean {
+  return isUniqueViolation(e, "categories_org_name_uq") || isUniqueViolation(e, "categories_org_activity_name_uq");
 }
 
 /** Update a category (name, order, icon, color). Categories.manage only. */
@@ -183,7 +209,21 @@ export async function updateCategory(headers: Headers, categoryId: string, raw: 
     if (body.sortOrder !== undefined) patch.sortOrder = body.sortOrder;
     if (body.icon !== undefined) patch.icon = body.icon;
     if (body.color !== undefined) patch.color = body.color;
-    await db.update(categories).set(patch).where(eq(categories.id, categoryId));
+    if (body.activityId !== undefined) {
+      if (body.activityId) {
+        const act = await db.select({ id: activities.id }).from(activities).where(eq(activities.id, body.activityId)).limit(1);
+        if (act.length === 0) throw new ApiError(400, "INVALID_ACTIVITY", "Activité inconnue.");
+      }
+      patch.activityId = body.activityId;
+    }
+    try {
+      await db.update(categories).set(patch).where(eq(categories.id, categoryId));
+    } catch (e) {
+      if (isCategoryNameConflict(e)) {
+        throw new ApiError(409, "CATEGORY_EXISTS", "Cette catégorie existe déjà.");
+      }
+      throw e;
+    }
     return { ok: true };
   });
 }
@@ -231,18 +271,41 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "products.view" });
 
-    // Total stock per product (derived from the append-only ledger).
+    // Total stock per product (derived from the append-only ledger), in BASE
+    // units — optionally for one branch (?branchId=, used by the POS).
+    const branchFilter = query.get("branchId");
+    const stockBranch = branchFilter && /^[0-9a-f-]{36}$/i.test(branchFilter) ? branchFilter : null;
     const stockRows = await db
       .select({
         productId: stockMovements.productId,
         qty: sql<number>`coalesce(sum(${stockMovements.qtyDelta}), 0)`,
       })
       .from(stockMovements)
+      .where(stockBranch ? eq(stockMovements.branchId, stockBranch) : undefined)
       .groupBy(stockMovements.productId);
     const stockByProduct = new Map(stockRows.map((r) => [r.productId, Number(r.qty)]));
+    // 0022 — stock locked in expired/blocked lots (never sellable).
+    const { rows: unusableRows } = await db.execute(sql`
+      select sm.product_id::text as product_id, coalesce(sum(sm.qty_delta), 0)::bigint as qty
+      from stock_movements sm join product_batches b on b.id = sm.batch_id
+      where sm.org_id = ${orgId}
+        and (b.blocked_at is not null or (b.expires_on is not null and b.expires_on < current_date))
+        ${stockBranch ? sql`and sm.branch_id = ${stockBranch}` : sql``}
+      group by sm.product_id
+    `);
+    const unusableByProduct = new Map(
+      (unusableRows as Array<{ product_id: string; qty: string | number }>).map((r) => [r.product_id, Number(r.qty)]),
+    );
+    const variantStock = await variantStockMap(db, orgId, stockBranch);
+    const activityFilter = query.get("activityId");
 
     const filters = [
       query.get("includeInactive") !== "1" ? eq(products.isActive, true) : undefined,
+      activityFilter === "none"
+        ? sql`${products.activityId} is null`
+        : activityFilter && /^[0-9a-f-]{36}$/i.test(activityFilter)
+          ? eq(products.activityId, activityFilter)
+          : undefined,
     ];
     if (q) {
       const pattern = `%${q}%`;
@@ -252,6 +315,7 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
           ilike(products.sku, pattern),
           ilike(products.barcode, pattern),
           sql`exists (select 1 from product_variants pv where pv.product_id = ${products.id} and pv.org_id = ${orgId} and pv.is_active = true and (pv.sku ilike ${pattern} or pv.barcode ilike ${pattern}))`,
+          sql`exists (select 1 from product_packagings pk where pk.product_id = ${products.id} and pk.org_id = ${orgId} and pk.is_active = true and pk.barcode ilike ${pattern})`,
         )!,
       );
     }
@@ -280,6 +344,14 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
         hasImage: sql<boolean>`${products.imageUrl} is not null`,
         categoryId: products.categoryId,
         categoryName: sql<string>`${categories.name}`,
+        // 0022 — multi-activity catalogue.
+        activityId: products.activityId,
+        itemType: products.itemType,
+        baseUnit: products.baseUnit,
+        unitFactor: products.unitFactor,
+        attributes: products.attributes,
+        consumeRecipe: products.consumeRecipe,
+        requiresPrescription: products.requiresPrescription,
       })
       .from(products)
       .leftJoin(categories, eq(products.categoryId, categories.id))
@@ -313,11 +385,17 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
       variantsByProduct.set(variant.productId, rows);
     }
 
+    const packagingsByProduct = await packagingsFor(db, productRows.map((p) => p.id));
+
     return productRows.map((p) => {
       const prices = priceBy.get(p.id) ?? {};
-      const totalStock = p.kind === "product" ? (stockByProduct.get(p.id) ?? 0) : null;
+      const factor = p.unitFactor || 1;
+      const toSale = (base: number) => (factor > 1 ? Math.round((base / factor) * 1000) / 1000 : base);
+      const stockedItem = p.kind === "product" && p.itemType !== "recipe";
+      const totalStockBase = stockedItem ? (stockByProduct.get(p.id) ?? 0) : null;
+      const totalStock = totalStockBase === null ? null : toSale(totalStockBase);
       const lowStock =
-        p.kind === "product" &&
+        stockedItem &&
         p.lowStockThreshold !== null &&
         (totalStock ?? 0) < p.lowStockThreshold;
       return {
@@ -332,11 +410,20 @@ export async function listProducts(headers: Headers, query: URLSearchParams) {
         marginPctUsd: computeMargin(p.costUsdMinor ?? null, prices.USD ?? null).marginPct,
         marginPctCdf: computeMargin(p.costCdfMinor ?? null, prices.CDF ?? null).marginPct,
         totalStock,
+        totalStockBase,
+        unusableStock: toSale(unusableByProduct.get(p.id) ?? 0),
         lowStock,
         variants: (variantsByProduct.get(p.id) ?? []).map((v) => ({
           id: v.id, name: v.name, sku: v.sku, barcode: v.barcode,
+          attributes: v.attributes,
           priceUsdMinor: v.priceUsdMinor ?? prices.USD ?? null,
           priceCdfMinor: v.priceCdfMinor ?? prices.CDF ?? null,
+          // Own stock only for `variant` items (legacy variants share the product stock).
+          stock: p.itemType === "variant" ? toSale(variantStock.get(v.id) ?? 0) : null,
+        })),
+        packagings: (packagingsByProduct.get(p.id) ?? []).map((k) => ({
+          id: k.id, label: k.label, factor: k.factor, barcode: k.barcode, canSell: k.canSell,
+          priceUsdMinor: k.priceUsdMinor, priceCdfMinor: k.priceCdfMinor,
         })),
       };
     });
@@ -397,6 +484,8 @@ export async function createProduct(headers: Headers, raw: unknown) {
       }
     }
 
+    // 0022 — barcodes are unique across products, variants and packagings.
+    await assertBarcodeFree(db, orgId, body.barcode);
     try {
       await db.insert(products).values({
         id,
@@ -404,6 +493,7 @@ export async function createProduct(headers: Headers, raw: unknown) {
         name: body.name,
         categoryId: body.categoryId ?? null,
         kind: body.kind ?? "product",
+        itemType: body.kind === "service" ? "service" : "simple",
         unit: body.unit ?? "piece",
         sku: body.sku ?? null,
         barcode: body.barcode ?? null,
@@ -429,6 +519,12 @@ export async function createProduct(headers: Headers, raw: unknown) {
         ? [{ productId: id, orgId, currency: "CDF" as const, amountMinor: body.prices.CDF, updatedBy: userId }]
         : []),
     ]);
+    await recordPriceHistory(db, orgId, userId, [
+      ...(body.prices.USD !== undefined ? [{ productId: id, field: "price" as const, currency: "USD" as const, amountMinor: body.prices.USD }] : []),
+      ...(body.prices.CDF !== undefined ? [{ productId: id, field: "price" as const, currency: "CDF" as const, amountMinor: body.prices.CDF }] : []),
+      ...(body.costUsdMinor != null ? [{ productId: id, field: "cost" as const, currency: "USD" as const, amountMinor: body.costUsdMinor }] : []),
+      ...(body.costCdfMinor != null ? [{ productId: id, field: "cost" as const, currency: "CDF" as const, amountMinor: body.costCdfMinor }] : []),
+    ]);
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Produit créé", detail: { productId: id, name: body.name } });
     return { id };
   });
@@ -447,15 +543,51 @@ export async function updateProduct(
     await authorize(db, { userId, permission: "products.update" });
 
     const existing = await db
-      .select({ id: products.id })
+      .select({
+        id: products.id,
+        barcode: products.barcode,
+        activityId: products.activityId,
+        itemType: products.itemType,
+        costUsdMinor: products.costUsdMinor,
+        costCdfMinor: products.costCdfMinor,
+      })
       .from(products)
       .where(eq(products.id, productId))
       .limit(1);
     if (existing.length === 0) {
       throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
     }
+    const current = existing[0]!;
 
+    // 0022 — barcode uniqueness (only when it changes), activity & attributes.
+    if (body.barcode !== undefined && body.barcode !== current.barcode) {
+      await assertBarcodeFree(db, orgId, body.barcode, { productId });
+    }
     const patch: Record<string, unknown> = { updatedAt: new Date() };
+    const targetActivityId = body.activityId !== undefined ? body.activityId : current.activityId;
+    if (body.activityId !== undefined) patch.activityId = body.activityId;
+    if (body.attributes !== undefined || (body.activityId && body.activityId !== current.activityId)) {
+      if (targetActivityId) {
+        const [act] = await db.select({ sector: activities.sector }).from(activities).where(eq(activities.id, targetActivityId)).limit(1);
+        if (!act) throw new ApiError(400, "INVALID_ACTIVITY", "Activité inconnue.");
+        if (body.attributes !== undefined) {
+          const { attributes, errors } = validateAttributes(
+            act.sector as Sector,
+            (current.itemType === "serial" ? "simple" : current.itemType) as CatalogItemType,
+            body.attributes,
+          );
+          if (errors.length > 0) throw new ApiError(400, "INVALID_ATTRIBUTES", errors.join(" "));
+          patch.attributes = attributes;
+          patch.requiresPrescription = attributes.classe === "Sur ordonnance" || attributes.classe === "Contrôlé";
+        }
+      } else if (body.attributes !== undefined && Object.keys(body.attributes).length > 0) {
+        throw new ApiError(400, "INVALID_ATTRIBUTES", "Rattachez d’abord l’article à une activité pour renseigner sa fiche métier.");
+      }
+    }
+    if (body.consumeRecipe !== undefined) {
+      if (current.itemType !== "recipe") throw new ApiError(400, "INVALID_ITEM", "Seuls les plats / recettes consomment des ingrédients.");
+      patch.consumeRecipe = body.consumeRecipe;
+    }
     if (body.name !== undefined) patch.name = body.name;
     if (body.categoryId !== undefined) patch.categoryId = body.categoryId;
     if (body.unit !== undefined) patch.unit = body.unit;
@@ -522,6 +654,18 @@ export async function updateProduct(
         );
       }
     }
+    // 0022 — price & cost history (append-only): one row per changed value.
+    const history: Parameters<typeof recordPriceHistory>[3] = [];
+    for (const [currency, amount] of Object.entries(body.prices ?? {}) as ["USD" | "CDF", number | null | undefined][]) {
+      if (amount !== undefined) history.push({ productId, field: "price", currency, amountMinor: amount });
+    }
+    if (body.costUsdMinor !== undefined && body.costUsdMinor !== current.costUsdMinor) {
+      history.push({ productId, field: "cost", currency: "USD", amountMinor: body.costUsdMinor });
+    }
+    if (body.costCdfMinor !== undefined && body.costCdfMinor !== current.costCdfMinor) {
+      history.push({ productId, field: "cost", currency: "CDF", amountMinor: body.costCdfMinor });
+    }
+    await recordPriceHistory(db, orgId, userId, history);
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Produit modifié", detail: { productId, fields: Object.keys(body) } });
     return { ok: true };
   });
@@ -563,6 +707,11 @@ const variantBody = z.object({
   barcode: z.string().max(64).nullable().optional(),
   priceUsdMinor: z.number().int().positive().nullable().optional(),
   priceCdfMinor: z.number().int().positive().nullable().optional(),
+  /** 0022 — structured attributes ({ taille: "M", couleur: "Rouge" }). */
+  attributes: z.record(z.string().min(1).max(40), z.string().trim().min(1).max(40)).optional(),
+  costUsdMinor: z.number().int().min(0).nullable().optional(),
+  costCdfMinor: z.number().int().min(0).nullable().optional(),
+  lowStockThreshold: z.number().int().min(0).max(1_000_000).nullable().optional(),
 });
 
 export async function createProductVariant(headers: Headers, productId: string, raw: unknown) {
@@ -573,8 +722,14 @@ export async function createProductVariant(headers: Headers, productId: string, 
     const [parent] = await db.select({ id: products.id }).from(products).where(eq(products.id, productId)).limit(1);
     if (!parent) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
     const id = uuidv7();
+    await assertBarcodeFree(db, orgId, body.barcode);
     try {
-      await db.insert(productVariants).values({ id, orgId, productId, name: body.name, sku: body.sku ?? null, barcode: body.barcode ?? null, priceUsdMinor: body.priceUsdMinor ?? null, priceCdfMinor: body.priceCdfMinor ?? null });
+      await db.insert(productVariants).values({
+        id, orgId, productId, name: body.name, sku: body.sku || null, barcode: body.barcode || null,
+        priceUsdMinor: body.priceUsdMinor ?? null, priceCdfMinor: body.priceCdfMinor ?? null,
+        attributes: body.attributes ?? {}, costUsdMinor: body.costUsdMinor ?? null, costCdfMinor: body.costCdfMinor ?? null,
+        lowStockThreshold: body.lowStockThreshold ?? null,
+      });
       await db.insert(activityLog).values({ orgId, actorId: userId, action: "Variante ajoutée", detail: { productId, variantId: id, name: body.name } });
     } catch (e) {
       if (String(e).includes("product_variants_org_sku_uq")) throw new ApiError(409, "SKU_EXISTS", "Cette référence SKU existe déjà.");

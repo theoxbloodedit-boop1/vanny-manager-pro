@@ -6,7 +6,9 @@ import { organizations } from "../db/schema/org";
 import { ApiError } from "./errors";
 import { takeCapturedMails } from "./email";
 import { isVirtualEmail } from "./phone";
-import { parseRoleList, ROLE_PERMISSIONS } from "./rbac/permissions";
+import { parseRoleList, effectivePermissions } from "./rbac/permissions";
+import { withTenantDb } from "../db/tenant";
+import { memberControls } from "../db/schema/team";
 import { accessInfoFor, type AccessInfo } from "./access";
 
 /**
@@ -41,8 +43,14 @@ export interface Me {
     brandName: string | null;
     logoUrl: string | null;
     brandColor: string | null;
+    /** 0023 — point-of-sale mode chosen by the Owner: free | simple | expert. */
+    posMode: "free" | "simple" | "expert";
   } | null;
   role?: string | null;
+  /** 0023 — active | suspended | removed (Owner decision). */
+  memberStatus?: "active" | "suspended" | "removed";
+  /** 0023 — notification types this person muted. */
+  notificationMutes?: string[];
   /** ADR-0022: effective business permissions (union over all roles) — the
    *  UI uses this to gate panels (e.g. vault) instead of role comparisons. */
   permissions?: string[];
@@ -113,6 +121,7 @@ export async function getMe(headers: Headers): Promise<Me> {
       brandName: organizations.brandName,
       logoUrl: organizations.logoUrl,
       brandColor: organizations.brandColor,
+      posMode: organizations.posMode,
     })
     .from(organizations)
     .where(inArray(organizations.id, orgIds));
@@ -152,15 +161,25 @@ export async function getMe(headers: Headers): Promise<Me> {
     brandName: org.brandName ?? null,
     logoUrl: org.logoUrl ?? null,
     brandColor: org.brandColor ?? null,
+    posMode: org.posMode === "simple" || org.posMode === "expert" ? org.posMode : "free",
   };
 
   const roles = parseRoleList(selectedMembership.role);
   me.role = roles[0] ?? null;
-  const permissions = new Set<string>();
-  for (const role of roles) {
-    for (const permission of ROLE_PERMISSIONS[role]) permissions.add(permission);
-  }
-  me.permissions = [...permissions];
+  // 0023 — Owner decisions for this person (status + à-la-carte permissions).
+  const controls = await withTenantDb(orgId, async (db) => {
+    const rows = await db
+      .select({ status: memberControls.status, grants: memberControls.permissionGrants, denies: memberControls.permissionDenies, mutes: memberControls.notificationMutes })
+      .from(memberControls)
+      .innerJoin(members, eq(members.id, memberControls.memberId))
+      .where(eq(members.userId, session.user.id))
+      .limit(1);
+    return rows[0] ?? null;
+  });
+  const status = (controls?.status ?? "active") as "active" | "suspended" | "removed";
+  me.memberStatus = roles.includes("owner") ? "active" : status;
+  me.notificationMutes = controls?.mutes ?? [];
+  me.permissions = me.memberStatus === "active" ? [...effectivePermissions(selectedMembership.role, controls)] : [];
   me.access = await accessInfoFor(authDb, orgId, {
     manager: roles.some((r) => r === "owner" || r === "admin"),
     timezone: org.timezone ?? null,

@@ -2,6 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Mail, MessageCircle, ShieldCheck } from "lucide-react";
 import {
   signInEmail,
@@ -29,6 +30,7 @@ import { Reveal } from "@/components/motion";
  */
 export default function AuthPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [signupVia, setSignupVia] = useState<"email" | "phone">("email");
   const [name, setName] = useState("");
@@ -82,6 +84,8 @@ export default function AuthPage() {
           : await signInPhone({ phone: identifier, password });
         if (!ok.ok) throw new Error(ok.error || "Connexion impossible");
       }
+      // Fresh identity: never route by a previous user's cached role/org.
+      queryClient.clear();
       router.replace("/post-auth");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erreur inattendue");

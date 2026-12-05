@@ -23,6 +23,7 @@ const SCAN_DIRS = ["src/server", "src/app"];
 const LEDGERS = [
   { var: "stockMovements", table: "stock_movements" },
   { var: "manualApprovals", table: "manual_approvals" },
+  { var: "catalogPriceHistory", table: "catalog_price_history" },
 ];
 
 function* walk(dir: string): Generator<string> {

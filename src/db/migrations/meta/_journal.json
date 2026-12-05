@@ -148,6 +148,20 @@
       "when": 1795724011000,
       "tag": "0021_crm_access_control",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1795724012000,
+      "tag": "0022_multi_activity_catalog",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1795724013000,
+      "tag": "0023_team_notifications_chat",
+      "breakpoints": true
     }
   ]
 }

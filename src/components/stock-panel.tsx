@@ -32,6 +32,7 @@ import {
 } from "@/components/ui";
 import { getJson, postJson } from "@/lib/http-client";
 import { userFacingError } from "@/lib/user-facing-error";
+import { formatQty, toMilli } from "@/lib/catalog-units";
 
 interface Branch {
   id: string;
@@ -42,6 +43,18 @@ interface Product {
   name: string;
   sku: string | null;
   unit: string;
+  kind?: string;
+  itemType?: string;
+  variants?: { id: string; name: string }[];
+}
+interface BatchLite {
+  id: string;
+  productId: string;
+  lotNumber: string;
+  expiresOn: string | null;
+  branchId: string | null;
+  qtyBase: number;
+  status: string;
 }
 interface Position {
   branchId: string;
@@ -51,13 +64,20 @@ interface Position {
   sku: string | null;
   unit: string;
   qty: number;
+  qtyBase?: number;
+  unitFactor?: number;
+  unusableQtyBase?: number;
   lowStockThreshold: number | null;
   lowStock: boolean;
 }
 interface Movement {
   id: string;
-  type: "purchase" | "adjustment" | "transfer_in" | "transfer_out" | "sale" | "return";
+  type: MovementType;
   qtyDelta: number;
+  variantName?: string | null;
+  lotNumber?: string | null;
+  unit?: string | null;
+  unitFactor?: number | null;
   branchId: string;
   branchName: string | null;
   productName: string | null;
@@ -67,13 +87,22 @@ interface Movement {
   createdAt: string;
 }
 
-const TYPE_LABELS: Record<Movement["type"], string> = {
+type MovementType =
+  | "purchase" | "adjustment" | "transfer_in" | "transfer_out" | "sale" | "return"
+  | "loss" | "breakage" | "expiry" | "consumption";
+type FormType = "purchase" | "adjustment" | "loss" | "breakage" | "expiry";
+
+const TYPE_LABELS: Record<MovementType, string> = {
   purchase: "Achat",
   adjustment: "Ajustement",
   transfer_in: "Transfert entrant",
   transfer_out: "Transfert sortant",
   sale: "Vente",
   return: "Retour",
+  loss: "Perte",
+  breakage: "Casse",
+  expiry: "Retrait péremption",
+  consumption: "Consommation recette",
 };
 
 export function StockPanel({ canEdit }: { canEdit: boolean }) {
@@ -95,17 +124,25 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
     queryKey: ["stock-movements"],
     queryFn: () => getJson<Movement[]>("/api/stock/movements?limit=30"),
   });
+  const batches = useQuery({
+    queryKey: ["catalog-batches"],
+    queryFn: () => getJson<BatchLite[]>("/api/catalog/batches"),
+    enabled: canEdit,
+  });
 
   function invalidate() {
     qc.invalidateQueries({ queryKey: ["stock-positions"] });
     qc.invalidateQueries({ queryKey: ["stock-movements"] });
+    qc.invalidateQueries({ queryKey: ["catalog-batches"] });
   }
 
   const [busy, setBusy] = useState<string | undefined>();
   const [error, setError] = useState("");
 
   // Movement form -------------------------------------------------------------
-  const [mType, setMType] = useState<"purchase" | "adjustment">("purchase");
+  const [mType, setMType] = useState<FormType>("purchase");
+  const [mVariant, setMVariant] = useState("");
+  const [mBatch, setMBatch] = useState("");
   const [mBranch, setMBranch] = useState("");
   const [mProduct, setMProduct] = useState("");
   const [mQty, setMQty] = useState("");
@@ -117,6 +154,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
   const [tTo, setTTo] = useState("");
   const [tProduct, setTProduct] = useState("");
   const [tQty, setTQty] = useState("");
+  const [tVariant, setTVariant] = useState("");
 
   async function run(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
@@ -135,20 +173,25 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
     await run("move", async () => {
       if (!mBranch) throw new Error("Choisissez la succursale.");
       if (!mProduct) throw new Error("Choisissez le produit.");
-      const qty = Number(mQty);
-      if (!Number.isInteger(qty) || qty < 1) throw new Error("Quantité invalide.");
+      // 0022 — decimal quantities (1,5 kg) are validated exactly server-side.
+      if (toMilli(mQty) === null) throw new Error("Quantité invalide (3 décimales max).");
+      const product = stockProducts.find((p) => p.id === mProduct);
+      if (product?.itemType === "variant" && !mVariant) throw new Error("Choisissez la taille / couleur.");
+      if (product?.itemType === "batch" && !mBatch) throw new Error("Choisissez le lot (pour un achat, utilisez la Réception rapide).");
       const body: Record<string, unknown> = {
         type: mType,
         branchId: mBranch,
         productId: mProduct,
-        qty,
+        qty: mQty.trim(),
       };
-      if (mType === "adjustment") {
+      if (mVariant) body.variantId = mVariant;
+      if (mBatch) body.batchId = mBatch;
+      if (mType !== "purchase") {
         if (!mReason.trim() || mReason.trim().length < 3)
-          throw new Error("Un motif est obligatoire pour un ajustement.");
-        body.direction = mDirection;
+          throw new Error("Un motif est obligatoire (inventaire, casse, péremption…).");
         body.reason = mReason.trim();
       }
+      if (mType === "adjustment") body.direction = mDirection;
       await postJson("/api/stock/movements", body);
       setMQty("");
       setMReason("");
@@ -161,18 +204,27 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
       if (!tTo) throw new Error("Choisissez la succursale de destination.");
       if (tFrom === tTo) throw new Error("Origine et destination doivent différer.");
       if (!tProduct) throw new Error("Choisissez le produit.");
-      const qty = Number(tQty);
-      if (!Number.isInteger(qty) || qty < 1) throw new Error("Quantité invalide.");
+      if (toMilli(tQty) === null) throw new Error("Quantité invalide (3 décimales max).");
+      const product = stockProducts.find((p) => p.id === tProduct);
+      if (product?.itemType === "variant" && !tVariant) throw new Error("Choisissez la taille / couleur à transférer.");
       await postJson("/api/stock/transfer", {
         fromBranchId: tFrom,
         toBranchId: tTo,
-        items: [{ productId: tProduct, qty }],
+        items: [{ productId: tProduct, qty: tQty.trim(), ...(tVariant ? { variantId: tVariant } : {}) }],
       });
       setTQty("");
     });
   }
 
-  const stockProducts = (products.data ?? []).filter((p) => p.unit); // active goods
+  // Active goods with their own stock (services and recipe dishes excluded).
+  const stockProducts = (products.data ?? []).filter(
+    (p) => p.unit && (p.kind ?? "product") === "product" && p.itemType !== "recipe",
+  );
+  const mProductObj = stockProducts.find((p) => p.id === mProduct);
+  const tProductObj = stockProducts.find((p) => p.id === tProduct);
+  const mLots = (batches.data ?? []).filter(
+    (b) => b.productId === mProduct && (!mBranch || b.branchId === mBranch) && b.qtyBase > 0,
+  );
 
   return (
     <Card
@@ -206,8 +258,13 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                         <AlertTriangle className="mr-1 size-3" /> bas
                       </Badge>
                     )}
+                    {(p.unusableQtyBase ?? 0) > 0 && (
+                      <Badge tone="danger">
+                        dont {formatQty(p.unusableQtyBase ?? 0, p.unitFactor ?? 1, p.unit)} périmé/bloqué
+                      </Badge>
+                    )}
                     <span className="text-sm font-bold tabular-nums">
-                      {p.qty} <span className="font-normal text-muted-foreground">{p.unit}</span>
+                      {p.qty.toLocaleString("fr-FR", { maximumFractionDigits: 3 })} <span className="font-normal text-muted-foreground">{p.unit}</span>
                     </span>
                   </div>
                 </li>
@@ -229,6 +286,9 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                 options={[
                   { value: "purchase", label: "Achat" },
                   { value: "adjustment", label: "Ajustement" },
+                  { value: "loss", label: "Perte" },
+                  { value: "breakage", label: "Casse" },
+                  { value: "expiry", label: "Péremption" },
                 ]}
               />
               <div className="grid gap-3 sm:grid-cols-2">
@@ -241,16 +301,43 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                   </Select>
                 </Field>
                 <Field label="Produit">
-                  <Select value={mProduct} onChange={(e) => setMProduct(e.target.value)}>
+                  <Select value={mProduct} onChange={(e) => { setMProduct(e.target.value); setMVariant(""); setMBatch(""); }}>
                     <option value="">— choisir —</option>
                     {stockProducts.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </Select>
                 </Field>
-                <Field label="Quantité">
-                  <Input type="number" min={1} value={mQty} onChange={(e) => setMQty(e.target.value)} placeholder="10" />
+                {mProductObj?.itemType === "variant" && (
+                  <Field label="Taille / couleur">
+                    <Select value={mVariant} onChange={(e) => setMVariant(e.target.value)}>
+                      <option value="">— choisir —</option>
+                      {(mProductObj.variants ?? []).map((v) => (
+                        <option key={v.id} value={v.id}>{v.name}</option>
+                      ))}
+                    </Select>
+                  </Field>
+                )}
+                {mProductObj?.itemType === "batch" && (
+                  <Field label="Lot">
+                    <Select value={mBatch} onChange={(e) => setMBatch(e.target.value)}>
+                      <option value="">— choisir —</option>
+                      {mLots.map((b) => (
+                        <option key={`${b.id}-${b.branchId ?? ""}`} value={b.id}>
+                          {b.lotNumber}{b.expiresOn ? ` · exp. ${b.expiresOn}` : ""}{b.status !== "ok" ? ` · ${b.status}` : ""}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                )}
+                <Field label={`Quantité${mProductObj ? ` (${mProductObj.unit})` : ""}`}>
+                  <Input inputMode="decimal" value={mQty} onChange={(e) => setMQty(e.target.value)} placeholder="10" />
                 </Field>
+                {mType !== "purchase" && (
+                  <Field label="Motif (obligatoire)">
+                    <Input value={mReason} onChange={(e) => setMReason(e.target.value)} placeholder={mType === "expiry" ? "Destruction PV n°…" : mType === "breakage" ? "Casier tombé…" : "Inventaire, vol constaté…"} />
+                  </Field>
+                )}
                 {mType === "adjustment" && (
                   <>
                     <Field label="Sens">
@@ -258,9 +345,6 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                         <option value="in">Entrée (+)</option>
                         <option value="out">Sortie (−)</option>
                       </Select>
-                    </Field>
-                    <Field label="Motif (obligatoire)">
-                      <Input value={mReason} onChange={(e) => setMReason(e.target.value)} placeholder="Inventaire, casse…" />
                     </Field>
                   </>
                 )}
@@ -296,15 +380,25 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                   </Select>
                 </Field>
                 <Field label="Produit">
-                  <Select value={tProduct} onChange={(e) => setTProduct(e.target.value)}>
+                  <Select value={tProduct} onChange={(e) => { setTProduct(e.target.value); setTVariant(""); }}>
                     <option value="">— choisir —</option>
                     {stockProducts.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </Select>
                 </Field>
-                <Field label="Quantité">
-                  <Input type="number" min={1} value={tQty} onChange={(e) => setTQty(e.target.value)} placeholder="5" />
+                {tProductObj?.itemType === "variant" && (
+                  <Field label="Taille / couleur">
+                    <Select value={tVariant} onChange={(e) => setTVariant(e.target.value)}>
+                      <option value="">— choisir —</option>
+                      {(tProductObj.variants ?? []).map((v) => (
+                        <option key={v.id} value={v.id}>{v.name}</option>
+                      ))}
+                    </Select>
+                  </Field>
+                )}
+                <Field label={`Quantité${tProductObj ? ` (${tProductObj.unit})` : ""}`}>
+                  <Input inputMode="decimal" value={tQty} onChange={(e) => setTQty(e.target.value)} placeholder="5" />
                 </Field>
               </div>
               <div className="flex items-center justify-between gap-3">
@@ -337,7 +431,9 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                 <li key={m.id} className="flex items-center justify-between gap-3 py-2.5">
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium">
-                      {TYPE_LABELS[m.type]} · {m.productName ?? "—"}
+                      {TYPE_LABELS[m.type] ?? m.type} · {m.productName ?? "—"}
+                      {m.variantName ? ` · ${m.variantName}` : ""}
+                      {m.lotNumber ? ` · lot ${m.lotNumber}` : ""}
                     </p>
                     <p className="truncate text-xs text-muted-foreground">
                       {new Date(m.createdAt).toLocaleString("fr-FR")}
@@ -352,7 +448,9 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                     }`}
                   >
                     {m.qtyDelta >= 0 ? "+" : ""}
-                    {m.qtyDelta}
+                    {m.unitFactor && m.unitFactor > 1 && m.unit
+                      ? formatQty(m.qtyDelta, m.unitFactor, m.unit)
+                      : m.qtyDelta}
                   </span>
                 </li>
               ))}

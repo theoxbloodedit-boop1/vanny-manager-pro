@@ -30,6 +30,12 @@ export const stockMovementTypeEnum = pgEnum("stock_movement_type", [
   "transfer_out",
   "sale",
   "return",
+  // 0022 — multi-activity catalogue (losses, breakage, expired-lot removal,
+  // recipe ingredient consumption). Appended, never rewritten.
+  "loss",
+  "breakage",
+  "expiry",
+  "consumption",
 ]);
 
 export const saleStatusEnum = pgEnum("sale_status", [
