@@ -343,6 +343,15 @@ export default function AdminPage() {
   // manager — who holds no members.*/branches.manage/categories.manage right —
   // never sees action controls it cannot use.
   const perms = me.data.permissions ?? [];
+  // Owner/admin only (the server fills daysLeft for managers only).
+  const acc = me.data.access;
+  const billing =
+    acc && acc.daysLeft !== null && acc.daysLeft !== undefined
+      ? {
+          note: acc.trialing ? `Essai · ${acc.daysLeft} j` : acc.daysLeft <= 7 ? `${acc.daysLeft} j` : null,
+          urgent: acc.daysLeft <= 5 || acc.level !== "active",
+        }
+      : null;
   const canManageMembers = perms.includes("members.manage");
   const canInvite = perms.includes("members.invite");
   const canManageBranches = perms.includes("branches.manage");
@@ -383,6 +392,7 @@ export default function AdminPage() {
         logoUrl={brandLogo}
         userName={me.data.user?.name ?? "?"}
         permissions={me.data.permissions ?? []}
+        billing={billing}
         onSignOut={async () => {
           await signOut();
           router.replace("/auth");
@@ -396,7 +406,7 @@ export default function AdminPage() {
           <TeamBar compact />
         </div>
         {/* Mobile nav */}
-        <AdminMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
+        <AdminMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} billing={billing} />
 
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
           <OrgAccessBanner access={me.data.access} />
@@ -430,6 +440,7 @@ export default function AdminPage() {
                   {org.businessSector || "—"} · {org.baseCurrency} · espace isolé
                 </p>
               </div>
+              {billing && acc && <SubscriptionCard access={acc} />}
               {perms.includes("reports.view") && <CommandCenter onOpenReports={() => setSection("rapports")} />}
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <Stat label="Membres" value={members.data?.length ?? "—"} icon={Users} />
@@ -990,3 +1001,36 @@ function ShareInviteControls({
     </div>
   );
 }
+
+/** Overview card: where the owner stands and the one button to pay. */
+function SubscriptionCard({ access }: { access: ClientAccess }) {
+  const days = access.daysLeft ?? 0;
+  const urgent = days <= 5 || access.level !== "active";
+  const title = access.trialing
+    ? days > 0
+      ? `Essai gratuit : encore ${days} jour${days > 1 ? "s" : ""}`
+      : "Votre essai gratuit est terminé"
+    : days > 0
+      ? `Formule ${access.planLabel ?? ""} : encore ${days} jour${days > 1 ? "s" : ""}`
+      : "Votre abonnement est à renouveler";
+  return (
+    <Link
+      href="/abonnement"
+      data-testid="subscription-card"
+      className={`flex min-h-16 items-center justify-between gap-3 rounded-card border p-4 shadow-card ${
+        urgent ? "border-warning/40 bg-warning-soft" : "border-border bg-background"
+      }`}
+    >
+      <span className="min-w-0">
+        <span className="block text-sm font-extrabold">{title}</span>
+        <span className="text-xs text-muted-foreground">
+          Voir les formules et payer par M-Pesa, Airtel Money ou Orange Money.
+        </span>
+      </span>
+      <span className="shrink-0 rounded-control bg-primary px-4 py-2 text-sm font-bold text-white">
+        {access.trialing || days > 7 ? "Voir" : "Payer"}
+      </span>
+    </Link>
+  );
+}
+

@@ -208,6 +208,10 @@ export interface AccessInfo {
   paymentInstructions: string;
   /** Owner/admin of a non-sanctioned org, online payment configured → show "Payer maintenant". */
   canPayOnline: boolean;
+  /** Free trial in progress (managers only, else false). */
+  trialing: boolean;
+  /** Whole days until the end of the trial / paid period (managers only). */
+  daysLeft: number | null;
 }
 
 function fmtDay(d: Date, timeZone: string | null): string {
@@ -315,6 +319,11 @@ export async function accessInfoFor(
       supportPhone: settings.supportPhone,
       paymentInstructions: opts.manager ? settings.paymentInstructions : "",
       canPayOnline,
+      trialing: opts.manager && sub?.status === "trialing",
+      daysLeft:
+        opts.manager && sub
+          ? Math.max(0, Math.ceil((sub.currentPeriodEnd.getTime() - now.getTime()) / 86_400_000))
+          : null,
     };
   } catch {
     return null;

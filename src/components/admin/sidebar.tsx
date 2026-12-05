@@ -16,6 +16,7 @@ import {
   Smartphone,
   ScrollText,
   BarChart3,
+  CreditCard,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -92,6 +93,7 @@ export function AdminSidebar({
   userName,
   onSignOut,
   permissions,
+  billing,
 }: {
   section: AdminSection;
   onNavigate: (s: AdminSection) => void;
@@ -100,6 +102,8 @@ export function AdminSidebar({
   userName: string;
   onSignOut: () => void;
   permissions: string[];
+  /** Owner/admin: show « Abonnement » (with a short status like « Essai · 12 j »). */
+  billing?: { note: string | null; urgent: boolean } | null | undefined;
 }) {
   return (
     <aside className="hidden h-screen w-full flex-col border-r border-border bg-background lg:flex lg:w-64 lg:shrink-0">
@@ -132,6 +136,7 @@ export function AdminSidebar({
             <span>Point de vente</span>
           </Link>
         )}
+        {billing && <BillingLink billing={billing} />}
         {NAV.filter((item) => canSee(item, permissions)).map((item) => {
           const Icon = item.icon;
           const active = section === item.id;
@@ -179,18 +184,42 @@ export function AdminSidebar({
   );
 }
 
+/** « Abonnement » entry (owner/admin) — opens /abonnement (see / pay). */
+function BillingLink({ billing, compact = false }: { billing: { note: string | null; urgent: boolean }; compact?: boolean }) {
+  return (
+    <Link
+      href="/abonnement"
+      data-testid="nav-abonnement"
+      className={
+        compact
+          ? `flex shrink-0 items-center gap-1.5 rounded-control px-3 py-2 text-xs font-bold ${billing.urgent ? "bg-warning-soft text-warning" : "bg-success-soft text-success"}`
+          : `flex w-full items-center gap-3 rounded-control px-3 py-2.5 text-sm font-bold transition-colors ${billing.urgent ? "bg-warning-soft text-warning" : "text-success hover:bg-success-soft"}`
+      }
+    >
+      <CreditCard className={compact ? "size-4 shrink-0" : "size-4.5 shrink-0"} aria-hidden />
+      <span>Abonnement</span>
+      {billing.note && !compact ? (
+        <span className="ml-auto rounded-full bg-background px-2 py-0.5 text-[0.65rem] font-extrabold">{billing.note}</span>
+      ) : null}
+    </Link>
+  );
+}
+
 /** Mobile top bar — compact nav for small screens (sidebar hidden < lg). */
 export function AdminMobileNav({
   section,
   onNavigate,
   permissions,
+  billing,
 }: {
   section: AdminSection;
   onNavigate: (s: AdminSection) => void;
   permissions: string[];
+  billing?: { note: string | null; urgent: boolean } | null | undefined;
 }) {
   return (
     <div className="flex gap-1 overflow-x-auto border-b border-border bg-background p-2 lg:hidden">
+      {billing && <BillingLink billing={billing} compact />}
       {NAV.filter((item) => canSee(item, permissions)).map((item) => {
         const Icon = item.icon;
         const active = section === item.id;

@@ -4,7 +4,7 @@ import type { AccessInfo } from "@/server/access";
 
 /** Minimal shape read from /api/me (`me.access`). */
 export type ClientAccess = Pick<AccessInfo, "level" | "source" | "banner" | "note" | "supportPhone" | "paymentInstructions"> &
-  Partial<Pick<AccessInfo, "canPayOnline">>;
+  Partial<Pick<AccessInfo, "canPayOnline" | "trialing" | "daysLeft" | "planLabel" | "periodEnd">>;
 
 function waLink(phone: string): string | null {
   const digits = phone.replace(/\D/g, "");
