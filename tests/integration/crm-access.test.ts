@@ -270,6 +270,8 @@ describe("settings", () => {
     expect(o.plansCatalog.find((p) => p.code === "enterprise")!.amountMinor).toBe(1500);
     expect(sub.plan).toBe("enterprise");
     expect((await getMe(h)).access?.supportPhone).toBe("+243 970 000 000");
+    // « Abonnement » menu + overview card: the owner sees the trial days left.
+    expect((await getMe(h)).access).toMatchObject({ trialing: true, daysLeft: 14 });
     await expect(updateCrmSettings(adminH, { ...settings, graceDays: 500 })).rejects.toThrow();
   });
 });
