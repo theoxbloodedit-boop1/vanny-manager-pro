@@ -217,3 +217,43 @@ export const platformSettings = pgTable("platform_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   updatedBy: text("updated_by"),
 });
+
+/**
+ * Migration 0026 — online subscription payment attempts (SasPay hosted
+ * checkout). Platform-only (FORCE RLS, no policy). A row turns `paid` only
+ * after VANNY re-verified the payment with the provider; the unique
+ * (provider, provider_transaction_id) makes a double renewal impossible.
+ * See src/server/subscription-checkout.ts.
+ */
+export const subscriptionCheckouts = pgTable(
+  "subscription_checkouts",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull(),
+    subscriptionId: uuid("subscription_id"),
+    createdBy: text("created_by").notNull(),
+    plan: text("plan").notNull(),
+    months: integer("months").notNull(),
+    currency: text("currency").notNull(),
+    amountMinor: bigint("amount_minor", { mode: "number" }).notNull(),
+    provider: text("provider").notNull().default("saspay"),
+    providerEnv: text("provider_env").notNull(),
+    providerSessionId: text("provider_session_id"),
+    checkoutUrl: text("checkout_url"),
+    status: text("status").notNull().default("creating"),
+    providerTransactionId: text("provider_transaction_id"),
+    providerReference: text("provider_reference"),
+    netAmountMinor: bigint("net_amount_minor", { mode: "number" }),
+    platformPaymentId: uuid("platform_payment_id"),
+    errorCode: text("error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    paidAt: timestamp("paid_at", { withTimezone: true }),
+    lastCheckedAt: timestamp("last_checked_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("subscription_checkouts_session_uq").on(t.provider, t.providerSessionId),
+    uniqueIndex("subscription_checkouts_tx_uq").on(t.provider, t.providerTransactionId),
+    index("subscription_checkouts_org_idx").on(t.orgId, t.createdAt),
+  ],
+);

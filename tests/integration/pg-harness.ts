@@ -40,7 +40,8 @@ export type SuiteName =
   | "access"
   | "catalog"
   | "team"
-  | "branches";
+  | "branches"
+  | "saspay";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -60,6 +61,7 @@ const PORTS: Record<string, number> = {
   catalog: 55447,
   team: 55448,
   branches: 55449,
+  saspay: 55450,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -79,6 +81,7 @@ const DATA_DIRS: Record<string, string> = {
   catalog: "/tmp/vanny-pg-catalog",
   team: "/tmp/vanny-pg-team",
   branches: "/tmp/vanny-pg-branches",
+  saspay: "/tmp/vanny-pg-saspay",
 };
 
 export interface HarnessUrls {
@@ -190,6 +193,8 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
   await admin.query(`GRANT SELECT ON TABLE products TO auth_app`);
   // Migration 0021 (CRM access control + settings).
   await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE platform_settings TO auth_app`);
+  // Migration 0026 (online subscription payment, SasPay).
+  await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE subscription_checkouts TO auth_app`);
 
   // Production parity (Neon role vanny_tenant_app, diagnostic 2026-12-05):
   // the tenant role has NO access to identity / control-plane tables. Any
@@ -199,7 +204,7 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
        "user", "session", "account", "verification", manual_approvals,
        operator_token_issuances, operator_token_revocations, billing_events,
        subscriptions, platform_access_log, platform_client_notes,
-       platform_payments, platform_settings
+       platform_payments, platform_settings, subscription_checkouts
      FROM tenant_app`,
   );
 

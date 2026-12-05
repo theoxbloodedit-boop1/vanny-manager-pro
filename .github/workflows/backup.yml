@@ -1,7 +1,7 @@
 name: Sauvegarde base de données (chaque nuit)
 
 # B3 (launch audit) — nightly, ENCRYPTED, RESTORE-TESTED backup of the Neon
-# production database. Runbook: docs/runbooks/sauvegarde-restauration.md
+# production database. Runbook: docs/SAUVEGARDE-RESTAURATION.md
 #
 # Required repository secrets (Settings → Secrets and variables → Actions):
 #   BACKUP_DATABASE_URL  Neon DIRECT (non-pooled) URL of the OWNER role
@@ -38,7 +38,7 @@ jobs:
       - name: Vérifier la configuration
         run: |
           if [ -z "$DB_URL" ] || [ -z "$PASSPHRASE" ]; then
-            echo "::error::Secrets manquants : BACKUP_DATABASE_URL et BACKUP_PASSPHRASE (voir docs/runbooks/sauvegarde-restauration.md)."
+            echo "::error::Secrets manquants : BACKUP_DATABASE_URL et BACKUP_PASSPHRASE (voir docs/SAUVEGARDE-RESTAURATION.md)."
             exit 1
           fi
           if [ "${#PASSPHRASE}" -lt 32 ]; then

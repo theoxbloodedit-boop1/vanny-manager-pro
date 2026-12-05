@@ -25,6 +25,12 @@ const planSchema = z.object({
   /** Monthly price, minor units (USD cents). 0 = free. */
   amountMinor: z.number().int().min(0).max(100_000_00),
   seats: z.number().int().min(1).max(1000),
+  /**
+   * Monthly price in Congolese francs (whole FC), for online payment in FC.
+   * 0 = FC not offered for this plan. Never derived from the USD price:
+   * USD and CDF are never converted (exchange rates move every day).
+   */
+  amountCdfMinor: z.number().int().min(0).max(1_000_000_000).default(0),
 });
 
 export const crmSettingsSchema = z.object({
@@ -53,6 +59,7 @@ export function defaultCrmSettings(): CrmSettings {
   const p = (code: PlanCode) => ({
     amountMinor: PLATFORM_PLANS[code]!.amountMinor,
     seats: PLATFORM_PLANS[code]!.seats,
+    amountCdfMinor: 0,
   });
   return {
     trialDays: envTrialDays(),

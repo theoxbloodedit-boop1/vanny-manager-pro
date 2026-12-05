@@ -107,8 +107,8 @@ describe("pure rules", () => {
     const s = mergeCrmSettings({ trialDays: 14, graceDays: -3, plans: { pro: { amountMinor: 1500, seats: 3 }, enterprise: "x" } });
     expect(s.trialDays).toBe(14);
     expect(s.graceDays).toBe(7);
-    expect(s.plans.pro).toEqual({ amountMinor: 1500, seats: 3 });
-    expect(s.plans.enterprise).toEqual({ amountMinor: 10000, seats: 20 });
+    expect(s.plans.pro).toEqual({ amountMinor: 1500, seats: 3, amountCdfMinor: 0 });
+    expect(s.plans.enterprise).toEqual({ amountMinor: 10000, seats: 20, amountCdfMinor: 0 });
   });
 });
 

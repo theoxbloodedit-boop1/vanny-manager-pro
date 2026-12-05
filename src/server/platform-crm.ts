@@ -59,6 +59,7 @@ import {
   readCrmSettings,
   SETTINGS_KEY,
   type CrmSettings,
+  type PlanCode,
 } from "./platform-settings";
 import { platformSettings } from "../db/schema/platform";
 
@@ -94,6 +95,15 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   bank: "Virement bancaire",
   other: "Autre",
 };
+
+/** Online payments (not selectable in the manual form). */
+export const ONLINE_PAYMENT_METHOD_LABELS: Record<string, string> = {
+  saspay: "Mobile money en ligne (SasPay)",
+};
+
+export function paymentMethodLabel(method: string): string {
+  return PAYMENT_METHOD_LABELS[method as PaymentMethod] ?? ONLINE_PAYMENT_METHOD_LABELS[method] ?? method;
+}
 
 export const NOTE_KINDS = ["note", "call", "whatsapp", "visit", "task"] as const;
 /** System-written timeline entries (not creatable from the note form). */
@@ -672,7 +682,7 @@ function toPaymentRow(
     amountMinor: p.amountMinor,
     currency: p.currency,
     method: p.method,
-    methodLabel: PAYMENT_METHOD_LABELS[p.method as PaymentMethod] ?? p.method,
+    methodLabel: paymentMethodLabel(p.method),
     reference: p.reference,
     months: p.months,
     paidAt: p.paidAt.toISOString(),
@@ -1079,6 +1089,109 @@ function fmtAmount(minor: number, currency: Currency): string {
  * when the client is still paid up, otherwise from today. Payment row +
  * subscription update + ledger row are ONE transaction.
  */
+type AuthTx = Parameters<Parameters<AuthDb["transaction"]>[0]>[0];
+
+export interface SubscriptionPaymentInput {
+  orgId: string;
+  amountMinor: number;
+  currency: Currency;
+  /** Stored code (manual methods, or "saspay" for online payments). */
+  method: string;
+  methodLabel: string;
+  reference: string | null;
+  months: number;
+  paidAt: Date;
+  operatorId: string;
+  note: string | null;
+  plan?: PlanCode | undefined;
+  now: Date;
+}
+
+/**
+ * THE subscription renewal, shared by the console (manual payment) and the
+ * online payment (SasPay): renews the period (from its end when still paid
+ * up, from now otherwise), optional plan change, append-only payment row and
+ * billing event — all inside the CALLER's transaction. The caller then runs
+ * `syncBillingLocks` (lifts the automatic read-only).
+ */
+export async function applySubscriptionPayment(tx: AuthTx, settings: CrmSettings, input: SubscriptionPaymentInput) {
+  const { orgId, amountMinor, now } = input;
+  const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1).for("update"))[0];
+  if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
+  const paidUp = sub.status === "active" && sub.currentPeriodEnd.getTime() > now.getTime();
+  const newStart = paidUp ? sub.currentPeriodStart : now;
+  const newEnd = addMonths(paidUp ? sub.currentPeriodEnd : now, input.months);
+  const newPlan = input.plan ?? sub.plan;
+  const planDef = planFor(settings, newPlan)!;
+  const planChanged = newPlan !== sub.plan;
+  const newSeats = planChanged ? planDef.seats : sub.seats;
+  // A plan change takes the catalogue price, in the currency the client just
+  // paid in when the console has a price in that currency (USD and CDF are
+  // never converted); otherwise the USD catalogue price.
+  const cdfPrice = settings.plans[newPlan as PlanCode]?.amountCdfMinor ?? 0;
+  const priceInCdf = planChanged && input.currency === "CDF" && cdfPrice > 0;
+  const newAmount = !planChanged ? sub.amountMinor : priceInCdf ? cdfPrice : planDef.amountMinor;
+  const newCurrency = !planChanged ? sub.currency : priceInCdf ? "CDF" : "USD";
+
+  await tx
+    .update(subscriptions)
+    .set({
+      plan: newPlan,
+      status: "active",
+      seats: newSeats,
+      amountMinor: newAmount,
+      currency: newCurrency,
+      currentPeriodStart: newStart,
+      currentPeriodEnd: newEnd,
+      updatedAt: now,
+    })
+    .where(eq(subscriptions.id, sub.id));
+
+  const paymentId = uuidv7();
+  await tx.insert(platformPayments).values({
+    id: paymentId,
+    orgId,
+    subscriptionId: sub.id,
+    amountMinor,
+    currency: input.currency,
+    method: input.method,
+    reference: input.reference,
+    months: input.months,
+    paidAt: input.paidAt,
+    operatorId: input.operatorId,
+    note: input.note,
+    createdAt: now,
+    periodEndBefore: sub.currentPeriodEnd,
+    periodEndAfter: newEnd,
+    statusBefore: sub.status,
+  });
+
+  const ref = input.reference ? ` (réf. ${input.reference})` : "";
+  await tx.insert(billingEvents).values({
+    id: uuidv7(),
+    subscriptionId: sub.id,
+    orgId,
+    action: "period_renewed",
+    operatorId: input.operatorId,
+    reason:
+      `Paiement reçu : ${fmtAmount(amountMinor, input.currency)} via ${input.methodLabel}${ref}` +
+      ` — ${input.months} mois, jusqu’au ${newEnd.toISOString().slice(0, 10)}` +
+      (input.note ? ` — ${input.note}` : ""),
+    previousPlan: sub.plan,
+    previousStatus: sub.status,
+    previousSeats: sub.seats,
+    newPlan,
+    newStatus: "active",
+    newSeats,
+    createdAt: now,
+  });
+
+  return {
+    paymentId,
+    subscription: { plan: newPlan, status: "active", periodEnd: newEnd.toISOString() },
+  };
+}
+
 export async function recordPayment(headers: Headers, orgId: string, raw: unknown) {
   const body = recordPaymentBody.parse(raw);
   const { operatorId } = await requirePlatformAdmin(headers);
@@ -1102,75 +1215,22 @@ export async function recordPayment(headers: Headers, orgId: string, raw: unknow
   const { settings } = await readCrmSettings(db);
   await ensureSubscriptions(db, settings);
   try {
-    const result = await db.transaction(async (tx) => {
-      const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1).for("update"))[0];
-      if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
-      const paidUp = sub.status === "active" && sub.currentPeriodEnd.getTime() > now.getTime();
-      const newStart = paidUp ? sub.currentPeriodStart : now;
-      const newEnd = addMonths(paidUp ? sub.currentPeriodEnd : now, body.months);
-      const newPlan = body.plan ?? sub.plan;
-      const planDef = planFor(settings, newPlan)!;
-      const planChanged = newPlan !== sub.plan;
-      const newSeats = planChanged ? planDef.seats : sub.seats;
-      const newAmount = planChanged ? planDef.amountMinor : sub.amountMinor;
-
-      await tx
-        .update(subscriptions)
-        .set({
-          plan: newPlan,
-          status: "active",
-          seats: newSeats,
-          amountMinor: newAmount,
-          currentPeriodStart: newStart,
-          currentPeriodEnd: newEnd,
-          updatedAt: now,
-        })
-        .where(eq(subscriptions.id, sub.id));
-
-      const paymentId = uuidv7();
-      await tx.insert(platformPayments).values({
-        id: paymentId,
+    const result = await db.transaction((tx) =>
+      applySubscriptionPayment(tx, settings, {
         orgId,
-        subscriptionId: sub.id,
         amountMinor,
         currency: body.currency,
         method: body.method,
+        methodLabel: PAYMENT_METHOD_LABELS[body.method],
         reference: body.reference || null,
         months: body.months,
         paidAt,
         operatorId,
         note: body.note || null,
-        createdAt: now,
-        periodEndBefore: sub.currentPeriodEnd,
-        periodEndAfter: newEnd,
-        statusBefore: sub.status,
-      });
-
-      const ref = body.reference ? ` (réf. ${body.reference})` : "";
-      await tx.insert(billingEvents).values({
-        id: uuidv7(),
-        subscriptionId: sub.id,
-        orgId,
-        action: "period_renewed",
-        operatorId,
-        reason:
-          `Paiement reçu : ${fmtAmount(amountMinor, body.currency)} via ${PAYMENT_METHOD_LABELS[body.method]}${ref}` +
-          ` — ${body.months} mois, jusqu’au ${newEnd.toISOString().slice(0, 10)}` +
-          (body.note ? ` — ${body.note}` : ""),
-        previousPlan: sub.plan,
-        previousStatus: sub.status,
-        previousSeats: sub.seats,
-        newPlan,
-        newStatus: "active",
-        newSeats,
-        createdAt: now,
-      });
-
-      return {
-        paymentId,
-        subscription: { plan: newPlan, status: "active", periodEnd: newEnd.toISOString() },
-      };
-    });
+        plan: body.plan,
+        now,
+      }),
+    );
     // The new period end lifts the automatic read-only immediately.
     await syncBillingLocks(db, settings.graceDays, orgId);
     if (body.liftSanction) {

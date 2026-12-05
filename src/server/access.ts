@@ -31,6 +31,7 @@ import { subscriptions } from "../db/schema/platform";
 import { PLATFORM_PLANS } from "./plans";
 import type { Permission } from "./rbac/permissions";
 import { readCrmSettings, sqlState } from "./platform-settings";
+import { readSasPayConfig } from "./saspay";
 
 const DAY_MS = 86_400_000;
 
@@ -205,6 +206,8 @@ export interface AccessInfo {
   currency: string | null;
   supportPhone: string;
   paymentInstructions: string;
+  /** Owner/admin of a non-sanctioned org, online payment configured → show "Payer maintenant". */
+  canPayOnline: boolean;
 }
 
 function fmtDay(d: Date, timeZone: string | null): string {
@@ -305,6 +308,7 @@ export async function accessInfoFor(
       currency: opts.manager ? (sub?.currency ?? null) : null,
       supportPhone: settings.supportPhone,
       paymentInstructions: opts.manager ? settings.paymentInstructions : "",
+      canPayOnline: opts.manager && orgRow.status === "active" && Boolean(readSasPayConfig().config),
     };
   } catch {
     return null;
