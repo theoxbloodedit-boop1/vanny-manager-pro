@@ -1,0 +1,39 @@
+# VannyManager Pro
+
+> Logiciel de gestion en ligne (ERP et CRM) pour les commerces de la République démocratique du Congo : caisse (point de vente), stock, crédits clients avec relances WhatsApp, coffre-fort, équipes et plusieurs succursales. Prix en dollars (USD) et en francs congolais (CDF) toujours séparés. Fonctionne sur téléphone, tablette et ordinateur, même sans connexion internet.
+
+Site officiel : https://www.vannymanagerpro.space
+Langue : français
+Pays : République démocratique du Congo (Kinshasa, Lubumbashi, Kolwezi et partout en RDC)
+
+## Pour qui
+- Boutiques (habillement, accessoires), bars et restaurants, pharmacies, salons de coiffure et de beauté, alimentation et épiceries.
+- Entrepreneurs avec une ou plusieurs succursales, et plusieurs activités dans la même entreprise.
+
+## Fonctionnalités
+- Caisse rapide avec reçu ; une session de caisse par vendeur et par devise (USD, CDF).
+- Stock en temps réel : alertes de stock bas, lots et dates d’expiration, transferts entre succursales.
+- Crédits clients : date d’échéance, retards visibles, versements partiels, promesses de paiement, bouton « Relancer sur WhatsApp » avec message prérempli, alerte quotidienne des retards.
+- Coffre-fort : épargne pour le loyer, les factures et l’impôt ; obligations mensuelles ; alertes avant l’échéance.
+- Équipe : invitations, rôles et permissions ; chaque employé ne voit que sa boutique.
+- Multi-succursales : vue d’ensemble de toutes les boutiques.
+- Mode hors ligne : les ventes sont synchronisées au retour du réseau.
+- Notifications sur téléphone, chat d’équipe, rapports.
+- Données de chaque entreprise isolées dans la base de données.
+
+## Tarifs (par mois, en dollars US)
+- Essai gratuit : 15 jours, sans carte bancaire.
+- Solo : 5 $ — 1 activité.
+- Duo : 10 $ — 2 activités.
+- Illimité : 25 $ — activités illimitées.
+- Paiement dans l’application : M-Pesa, Airtel Money, Orange Money ou carte bancaire.
+
+## Contact
+- WhatsApp : +243 978 508 099
+- E-mail : vannymanagerpro@gmail.com
+
+## Pages utiles
+- [Accueil](https://www.vannymanagerpro.space/)
+- [Tarifs](https://www.vannymanagerpro.space/tarifs)
+- [Conditions d’utilisation](https://www.vannymanagerpro.space/conditions)
+- [Politique de confidentialité](https://www.vannymanagerpro.space/confidentialite)
