@@ -508,6 +508,53 @@ export default function SalesPage() {
     return typeof q === "number" && q <= 0;
   };
   const needsVariant = (p: Product) => p.itemType === "variant" && !selectedVariants[p.id];
+  const priceIn = (cur: "USD" | "CDF", x: { priceUsdMinor?: number | null; priceCdfMinor?: number | null }) =>
+    (cur === "USD" ? x.priceUsdMinor : x.priceCdfMinor) ?? null;
+  /**
+   * Readable price for a tile/row. A product with sizes shows « dès 7 200 FC »
+   * until a size is chosen (instead of the misleading « pas de prix CDF »).
+   */
+  const priceText = (p: Product): { text: string; ok: boolean } => {
+    if (needsVariant(p)) {
+      const prices = (p.variants ?? []).map((v) => priceIn(currency, v)).filter((x): x is number => x !== null);
+      if (prices.length > 0) {
+        const min = Math.min(...prices);
+        return { text: min === Math.max(...prices) ? formatAmount(min) : `dès ${formatAmount(min)}`, ok: true };
+      }
+    }
+    if (hasPriceInCurrency(p)) return { text: formatAmount(productPrice(p, selectedVariants[p.id])!), ok: true };
+    const other = currency === "USD" ? "CDF" : "USD";
+    const otherPriced = priceIn(other, p) !== null || (p.variants ?? []).some((v) => priceIn(other, v) !== null);
+    return { text: otherPriced ? `Prix en ${other === "CDF" ? "FC" : "USD"} seulement` : "Sans prix", ok: false };
+  };
+  /** Why a product cannot be added right now — in plain words, never cut off. */
+  const blockReason = (p: Product): { text: string; tone: "info" | "danger" } | null => {
+    if (needsVariant(p)) return { text: "👇 Choisir la taille", tone: "info" };
+    if (!hasPriceInCurrency(p)) {
+      const other = currency === "USD" ? "CDF" : "USD";
+      const otherPriced = priceIn(other, p) !== null || (p.variants ?? []).some((v) => priceIn(other, v) !== null);
+      return otherPriced
+        ? { text: `Vendu en ${other === "CDF" ? "FC" : "USD"} : touchez ${other} en haut`, tone: "info" }
+        : { text: "Pas de prix : voir Catalogue", tone: "danger" };
+    }
+    if (isOutOfStock(p)) return { text: "Stock 0 ici", tone: "danger" };
+    return null;
+  };
+  const variantOptionLabel = (v: NonNullable<Product["variants"]>[number]) => {
+    const price = priceIn(currency, v);
+    const stockTxt = typeof v.stock === "number" ? (v.stock <= 0 ? " · épuisé" : ` · ${fmtQty(v.stock)} en stock`) : "";
+    return `${v.name}${price !== null ? ` · ${formatAmount(price)}` : ""}${stockTxt}`;
+  };
+  const openVariantPicker = (p: Product) => {
+    const el = document.getElementById(`variant-${p.id}`) as (HTMLSelectElement & { showPicker?: () => void }) | null;
+    if (!el) return;
+    el.focus();
+    try {
+      el.showPicker?.();
+    } catch {
+      /* focus is enough on browsers without showPicker */
+    }
+  };
   const visibleProducts = (products.data ?? []).filter((p) => {
     const term = productSearch.trim().toLocaleLowerCase("fr");
     return !term || [p.name, p.sku ?? "", p.barcode ?? "", p.categoryName ?? ""]
@@ -1215,7 +1262,11 @@ export default function SalesPage() {
                 /* S6 — big product tiles: one tap = one more in the basket */
                 <div className="grid max-h-[28rem] grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3" data-testid="pos-tiles">
                   {visibleProducts.map((p) => {
-                    const blocked = !hasPriceInCurrency(p) || needsVariant(p);
+                    // The server refuses a sale without stock (409) — the tile says so
+                    // BEFORE, in full words. A product with sizes opens the size list.
+                    const reason = blockReason(p);
+                    const price = priceText(p);
+                    const blocked = reason !== null && !needsVariant(p);
                     const inCart = cart.filter((c) => c.productId === p.id).reduce((n, c) => n + c.qty, 0);
                     const stock = stockLabel(p).replace(/^ · /, "");
                     const sellablePacks = (p.packagings ?? []).filter((k) => k.canSell && packagingPrice(k) !== null);
@@ -1224,7 +1275,7 @@ export default function SalesPage() {
                         <button
                           type="button"
                           disabled={blocked}
-                          onClick={() => addProduct(p)}
+                          onClick={() => (needsVariant(p) ? openVariantPicker(p) : addProduct(p))}
                           aria-label={`Ajouter ${p.name}`}
                           className="flex flex-1 flex-col items-stretch gap-1 p-2 text-left transition-transform active:scale-[0.97] disabled:opacity-50"
                         >
@@ -1237,22 +1288,27 @@ export default function SalesPage() {
                             </span>
                           )}
                           <span className="line-clamp-2 text-sm font-semibold leading-tight">{p.name}</span>
-                          <span className="text-sm font-extrabold tabular-nums text-primary">
-                            {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : `pas de prix ${currency}`}
+                          <span className={`text-sm font-extrabold tabular-nums ${price.ok ? "text-primary" : "text-muted-foreground"}`}>
+                            {price.text}
                           </span>
-                          {stock && (
-                            <span className={`truncate text-[0.7rem] ${isOutOfStock(p) ? "font-bold text-accent" : "text-muted-foreground"}`}>
-                              {isOutOfStock(p) ? "Épuisé — faites d’abord un achat / entrée de stock" : stock}
+                          {reason ? (
+                            <span
+                              className={`rounded-control px-1.5 py-1 text-[0.7rem] font-bold leading-snug ${reason.tone === "danger" ? "bg-danger-soft text-danger" : "bg-primary-faint text-primary"}`}
+                              data-testid="pos-tile-reason"
+                            >
+                              {reason.text}
                             </span>
+                          ) : (
+                            stock && <span className="truncate text-[0.7rem] text-muted-foreground">{stock}</span>
                           )}
                         </button>
                         {inCart > 0 && (
                           <span key={inCart} className="animate-bump pointer-events-none absolute right-1.5 top-1.5 flex min-w-6 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-extrabold leading-6 text-white">{fmtQty(inCart)}</span>
                         )}
                         {p.variants?.length ? (
-                          <select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants((v) => ({ ...v, [p.id]: e.target.value }))} className="mx-2 mb-2 h-8 rounded-control border border-border bg-surface-raised px-1 text-xs">
-                            <option value="">{p.itemType === "variant" ? "Taille / couleur…" : "Standard"}</option>
-                            {p.variants.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                          <select id={`variant-${p.id}`} aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants((v) => ({ ...v, [p.id]: e.target.value }))} className={`mx-2 mb-2 h-9 rounded-control border bg-surface-raised px-1 text-xs ${needsVariant(p) ? "border-primary font-semibold text-primary" : "border-border"}`}>
+                            <option value="">{p.itemType === "variant" ? "Choisir la taille / couleur" : "Standard"}</option>
+                            {p.variants.map((v) => <option key={v.id} value={v.id}>{variantOptionLabel(v)}</option>)}
                           </select>
                         ) : null}
                         {sellablePacks.length > 0 && (
@@ -1283,12 +1339,15 @@ export default function SalesPage() {
                         )}
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold">{p.name}</p>
-                          {p.variants?.length ? <Select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants(v => ({...v,[p.id]:e.target.value}))} className="mt-1 h-8 text-xs"><option value="">{p.itemType === "variant" ? "— taille / couleur —" : "Produit standard"}</option>{p.variants.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select> : null}
+                          {p.variants?.length ? <Select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants(v => ({...v,[p.id]:e.target.value}))} className="mt-1 h-8 text-xs"><option value="">{p.itemType === "variant" ? "— taille / couleur —" : "Produit standard"}</option>{p.variants.map(v=><option key={v.id} value={v.id}>{variantOptionLabel(v)}</option>)}</Select> : null}
                           <p className="text-xs text-muted-foreground">
                             {p.categoryName ? `${p.categoryName} · ` : ""}
-                            {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : "prix n/a en " + currency}
+                            {priceText(p).text}
                             {stockLabel(p)}
                           </p>
+                          {blockReason(p) && (
+                            <p className={`text-[0.7rem] font-bold ${blockReason(p)!.tone === "danger" ? "text-danger" : "text-primary"}`}>{blockReason(p)!.text}</p>
+                          )}
                           {(p.packagings ?? []).some((k) => k.canSell && packagingPrice(k) !== null) && (
                             <div className="mt-1 flex flex-wrap gap-1">
                               {(p.packagings ?? []).filter((k) => k.canSell && packagingPrice(k) !== null).map((k) => (
@@ -1308,7 +1367,7 @@ export default function SalesPage() {
                       <Button
                         variant="outline"
                         className="h-8 w-8 p-0 disabled:opacity-40"
-                        disabled={!hasPriceInCurrency(p) || needsVariant(p)}
+                        disabled={blockReason(p) !== null}
                         title={needsVariant(p) ? "Choisissez d'abord la taille / couleur" : undefined}
                         onClick={() => addProduct(p)}
                         aria-label={`Ajouter ${p.name}`}

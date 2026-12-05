@@ -3,13 +3,15 @@ import * as z from "zod";
 import { withTenantDb, type TenantDb } from "../db/tenant";
 import { members } from "../db/schema/auth";
 import { branchAccess, branches } from "../db/schema/org";
-import { chatMessages, chatReads } from "../db/schema/team";
+import { chatAttachments, chatMessages, chatReads } from "../db/schema/team";
 import { uuidv7 } from "../lib/uuid";
 import { getAuth } from "../auth";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { notifySafe, requireMember } from "./notifications";
 import { parseRoleList } from "./rbac/permissions";
+import { MemoryRateLimiter } from "./rate-limit";
+import { attachmentLabel, validateAttachment } from "./chat-attachments";
 
 /**
  * 0023 — TEAM CHAT. Channels:
@@ -35,7 +37,11 @@ interface Ctx {
 async function context(db: TenantDb, userId: string, orgId: string): Promise<Ctx> {
   const m = await requireMember(db, userId);
   const roles = parseRoleList(m.role);
-  const ba = await db.select({ branchId: branchAccess.branchId }).from(branchAccess).where(eq(branchAccess.userId, userId));
+  // 0024 — a SUSPENDED branch assignment no longer opens that branch's channel.
+  const ba = await db
+    .select({ branchId: branchAccess.branchId })
+    .from(branchAccess)
+    .where(and(eq(branchAccess.userId, userId), eq(branchAccess.status, "active")));
   return { userId, orgId, isOwnerLike: roles.includes("owner") || roles.includes("admin"), branchIds: new Set(ba.map((r) => r.branchId)) };
 }
 
@@ -121,17 +127,60 @@ export async function listMessages(headers: Headers, query: URLSearchParams) {
   return withTenantDb(orgId, async (db) => {
     const ctx = await context(db, userId, orgId);
     await assertChannel(db, ctx, channel);
+    // 0025 — attachment METADATA only (never the bytes) via a left join.
     const base = db
-      .select({ id: chatMessages.id, senderUserId: chatMessages.senderUserId, senderName: chatMessages.senderName, body: chatMessages.body, createdAt: chatMessages.createdAt })
-      .from(chatMessages);
-    const items = after
-      ? await base.where(and(eq(chatMessages.channel, channel), gt(chatMessages.createdAt, new Date(after)))).orderBy(asc(chatMessages.createdAt)).limit(200)
+      .select({
+        id: chatMessages.id,
+        senderUserId: chatMessages.senderUserId,
+        senderName: chatMessages.senderName,
+        body: chatMessages.body,
+        createdAt: chatMessages.createdAt,
+        attId: chatAttachments.id,
+        attKind: chatAttachments.kind,
+        attMime: chatAttachments.mime,
+        attName: chatAttachments.fileName,
+        attSize: chatAttachments.sizeBytes,
+        attDuration: chatAttachments.durationSec,
+      })
+      .from(chatMessages)
+      .leftJoin(chatAttachments, eq(chatAttachments.messageId, chatMessages.id));
+    const afterDate = after ? new Date(after) : null;
+    const rows = afterDate && !Number.isNaN(afterDate.getTime())
+      ? await base.where(and(eq(chatMessages.channel, channel), gt(chatMessages.createdAt, afterDate))).orderBy(asc(chatMessages.createdAt)).limit(200)
       : (await base.where(eq(chatMessages.channel, channel)).orderBy(desc(chatMessages.createdAt)).limit(60)).reverse();
+    const items = rows.map((r) => {
+      const attachment = r.attId
+        ? { id: r.attId, kind: r.attKind as "image" | "audio" | "file", mime: r.attMime!, fileName: r.attName!, sizeBytes: r.attSize!, durationSec: r.attDuration ?? null }
+        : null;
+      // No caption → the stored automatic label is not repeated under the media.
+      const body = attachment && r.body === attachmentLabel(attachment) ? "" : r.body;
+      return { id: r.id, senderUserId: r.senderUserId, senderName: r.senderName, body, createdAt: r.createdAt, attachment };
+    });
     return { items, me: userId };
   });
 }
 
-const sendBody = z.object({ channel: z.string().min(4).max(200), body: z.string().trim().min(1).max(2000) }).strict();
+const sendBody = z
+  .object({
+    channel: z.string().min(4).max(200),
+    body: z.string().trim().max(2000).optional().default(""),
+    // 0025 — optional attachment (base64 data URL ≤ 3 MB decoded).
+    attachment: z
+      .object({
+        name: z.string().max(200).optional(),
+        dataUrl: z.string().min(10).max(4_200_000),
+        durationSec: z.number().min(0).max(600).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine((b) => b.body.length > 0 || !!b.attachment, { message: "Message vide.", path: ["body"] });
+
+/** Per-org storage budget for chat attachments (database storage is shared). */
+const orgQuotaBytes = () => Number(process.env.CHAT_ATTACHMENTS_ORG_QUOTA_MB ?? 100) * 1_000_000;
+/** Anti-flood: 30 attachments / 10 min / person (per server instance). */
+const attachmentLimiter = new MemoryRateLimiter(10 * 60_000, 30);
 
 export async function sendMessage(headers: Headers, raw: unknown) {
   const body = sendBody.parse(raw);
@@ -143,13 +192,42 @@ export async function sendMessage(headers: Headers, raw: unknown) {
     const ctx = await context(db, userId, orgId);
     const { peer } = await assertChannel(db, ctx, body.channel);
     const id = uuidv7();
+    const att = body.attachment ? validateAttachment(body.attachment) : null;
+    if (att) {
+      if (!attachmentLimiter.hit(`chat-att:${userId}`).ok) {
+        throw new ApiError(429, "TOO_MANY_ATTACHMENTS", "Trop de fichiers envoyés en peu de temps. Attendez quelques minutes.");
+      }
+      const { rows: used } = await db.execute(sql`SELECT coalesce(sum(size_bytes), 0)::bigint AS n FROM chat_attachments WHERE org_id = ${orgId}`);
+      if (Number((used[0] as { n: string | number }).n) + att.bytes.length > orgQuotaBytes()) {
+        throw new ApiError(413, "CHAT_STORAGE_FULL", "L’espace réservé aux fichiers du chat est plein. Contactez l’équipe VANNY.");
+      }
+    }
+    const text = body.body || (att ? attachmentLabel(att) : "");
     const [row] = await db
       .insert(chatMessages)
-      .values({ id, orgId, channel: body.channel, senderUserId: userId, senderName, body: body.body })
+      .values({ id, orgId, channel: body.channel, senderUserId: userId, senderName, body: text })
       .returning({ id: chatMessages.id, createdAt: chatMessages.createdAt });
+    let attachment: { id: string; kind: string; mime: string; fileName: string; sizeBytes: number; durationSec: number | null } | null = null;
+    if (att) {
+      const attId = uuidv7();
+      await db.insert(chatAttachments).values({
+        id: attId,
+        orgId,
+        messageId: id,
+        channel: body.channel,
+        kind: att.kind,
+        mime: att.mime,
+        fileName: att.fileName,
+        sizeBytes: att.bytes.length,
+        durationSec: att.durationSec,
+        data: att.bytes,
+        createdBy: userId,
+      });
+      attachment = { id: attId, kind: att.kind, mime: att.mime, fileName: att.fileName, sizeBytes: att.bytes.length, durationSec: att.durationSec };
+    }
     await markRead(db, orgId, userId, body.channel);
     // Notify (bell + push) — DM: the peer; branch: people of that branch; team: everyone.
-    const preview = body.body.length > 120 ? `${body.body.slice(0, 117)}…` : body.body;
+    const preview = text.length > 120 ? `${text.slice(0, 117)}…` : text;
     const title = peer ? `💬 ${senderName}` : `💬 ${senderName} · ${body.channel === "team" ? "Équipe" : "Succursale"}`;
     if (peer) {
       await notifySafe(db, { orgId, type: "chat.message", title, body: preview, link: `/chat?c=${encodeURIComponent(body.channel)}`, userIds: [peer], pushOnly: true });
@@ -167,7 +245,26 @@ export async function sendMessage(headers: Headers, raw: unknown) {
         pushOnly: true,
       });
     }
-    return { id: row!.id, createdAt: row!.createdAt };
+    return { id: row!.id, createdAt: row!.createdAt, attachment };
+  });
+}
+
+/**
+ * 0025 — one attachment's bytes, after the SAME channel check as the messages
+ * (team / branch with an active assignment / the two people of a DM). RLS
+ * already confines the lookup to the caller's company.
+ */
+export async function getAttachment(headers: Headers, id: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "Fichier introuvable.");
+  }
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    const [row] = await db.select().from(chatAttachments).where(eq(chatAttachments.id, id)).limit(1);
+    if (!row) throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "Fichier introuvable.");
+    const ctx = await context(db, userId, orgId);
+    await assertChannel(db, ctx, row.channel);
+    return { kind: row.kind, mime: row.mime, fileName: row.fileName, bytes: row.data };
   });
 }
 

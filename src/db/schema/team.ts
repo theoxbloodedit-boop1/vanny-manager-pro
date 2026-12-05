@@ -1,4 +1,4 @@
-import { index, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { customType, index, integer, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { organizations } from "./org";
 import { members, users } from "./auth";
@@ -93,4 +93,37 @@ export const chatReads = pgTable(
     lastReadAt: timestamp("last_read_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.orgId, t.userId, t.channel] }), tenantIsolationPolicy(t.orgId)],
+).enableRLS();
+
+/** Raw bytes (PostgreSQL bytea) — node-postgres returns a Buffer. */
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  },
+});
+
+/**
+ * 0025 — chat attachment (photo, voice note, file). One per message; bytes are
+ * never part of the message list, they are served one by one after the same
+ * channel check (see server/chat-attachments.ts). Append-only (DB trigger).
+ */
+export const chatAttachments = pgTable(
+  "chat_attachments",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    messageId: uuid("message_id").notNull().unique().references(() => chatMessages.id, { onDelete: "cascade" }),
+    channel: text("channel").notNull(),
+    /** image | audio | file */
+    kind: text("kind").notNull(),
+    /** MIME detected from the bytes — never the client's label. */
+    mime: text("mime").notNull(),
+    fileName: text("file_name").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    durationSec: integer("duration_sec"),
+    data: bytea("data").notNull(),
+    createdBy: text("created_by").notNull().references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("chat_attachments_org_idx").on(t.orgId, t.createdAt), tenantIsolationPolicy(t.orgId)],
 ).enableRLS();

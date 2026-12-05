@@ -22,7 +22,8 @@ import {
   subscribePush,
   testNotification,
 } from "../../src/server/notifications";
-import { dmChannel, listChannels, listMessages, readChannel, sendMessage } from "../../src/server/chat";
+import { dmChannel, getAttachment, listChannels, listMessages, readChannel, sendMessage } from "../../src/server/chat";
+import { setAssignmentStatus } from "../../src/server/branch-staff";
 
 /**
  * 0023 — TEAM (suspend / branch revoke / à-la-carte permissions / POS mode),
@@ -313,3 +314,78 @@ describe("Lot 5 — chat", () => {
     await expect(listMessages(other, new URLSearchParams({ channel: dmChannel(ownerId, sellerId) }))).rejects.toMatchObject({ status: 403 });
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* 0025 — chat attachments: photo, voice note, document                */
+/* ------------------------------------------------------------------ */
+describe("0025 — chat : photo, message vocal, fichier", () => {
+  const b64 = (b: Buffer, mime: string) => `data:${mime};base64,${b.toString("base64")}`;
+  const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), randomBytes(200)]);
+  const WEBM = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), randomBytes(500)]);
+  const PDF = Buffer.concat([Buffer.from("%PDF-1.4\n"), randomBytes(300)]);
+
+  it("photo dans « Toute l'équipe » : visible par l'équipe, octets identiques, aperçu « 📷 Photo »", async () => {
+    const sent = await sendMessage(owner, { channel: "team", attachment: { name: "rayon.png", dataUrl: b64(PNG, "image/png") } });
+    expect(sent.attachment).toMatchObject({ kind: "image", mime: "image/png", sizeBytes: PNG.length });
+    const msgs = await listMessages(seller, new URLSearchParams({ channel: "team" }));
+    const last = msgs.items.at(-1)!;
+    expect(last.attachment).toMatchObject({ id: sent.attachment!.id, kind: "image" });
+    expect(last.body).toBe(""); // automatic label not repeated under the photo
+    expect(JSON.stringify(msgs)).not.toContain(PNG.toString("base64").slice(0, 40)); // bytes never in the list
+    const file = await getAttachment(seller, sent.attachment!.id);
+    expect(file.mime).toBe("image/png");
+    expect(Buffer.compare(file.bytes, PNG)).toBe(0);
+    const team = (await listChannels(cashier)).channels.find((c) => c.id === "team")!;
+    expect(team.lastMessage).toContain("📷 Photo");
+  });
+
+  it("message vocal en privé : seuls les deux interlocuteurs peuvent l'écouter", async () => {
+    const dm = dmChannel(ownerId, sellerId);
+    const sent = await sendMessage(seller, { channel: dm, attachment: { name: "message-vocal.webm", dataUrl: b64(WEBM, "audio/webm;codecs=opus"), durationSec: 7 } });
+    expect(sent.attachment).toMatchObject({ kind: "audio", mime: "audio/webm", durationSec: 7 });
+    expect((await getAttachment(owner, sent.attachment!.id)).bytes.length).toBe(WEBM.length);
+    await expect(getAttachment(cashier, sent.attachment!.id)).rejects.toMatchObject({ status: 403 });
+    const items = (await listMessages(owner, new URLSearchParams({ channel: dm }))).items;
+    expect(items.at(-1)!.attachment).toMatchObject({ kind: "audio", durationSec: 7 });
+  });
+
+  it("document avec légende dans une succursale : refusé à qui n'y a pas accès, invisible pour une autre entreprise", async () => {
+    const sent = await sendMessage(owner, { channel: `branch:${lubum}`, body: "Facture du fournisseur", attachment: { name: "facture.pdf", dataUrl: b64(PDF, "application/pdf") } });
+    const items = (await listMessages(owner, new URLSearchParams({ channel: `branch:${lubum}` }))).items;
+    expect(items.at(-1)).toMatchObject({ body: "Facture du fournisseur", attachment: { kind: "file", fileName: "facture.pdf" } });
+    await expect(getAttachment(cashier, sent.attachment!.id)).rejects.toMatchObject({ status: 403 }); // Centre only
+    await expect(getAttachment(seller, sent.attachment!.id)).rejects.toMatchObject({ status: 403 }); // Lubumbashi revoked above
+    await expect(getAttachment(other, sent.attachment!.id)).rejects.toMatchObject({ status: 404 }); // RLS
+    await expect(getAttachment(owner, "pas-un-id")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("fichiers dangereux, message vide et dépassement du quota sont refusés", async () => {
+    await expect(
+      sendMessage(owner, { channel: "team", attachment: { name: "x.html", dataUrl: b64(Buffer.from("<html><script>alert(1)</script>"), "text/html") } }),
+    ).rejects.toMatchObject({ status: 400, code: "INVALID_ATTACHMENT" });
+    await expect(sendMessage(owner, { channel: "team", body: "   " })).rejects.toThrow();
+    process.env.CHAT_ATTACHMENTS_ORG_QUOTA_MB = "0.001"; // 1 000 bytes, already used
+    try {
+      await expect(sendMessage(owner, { channel: "team", attachment: { name: "p.png", dataUrl: b64(PNG, "image/png") } })).rejects.toMatchObject({
+        status: 413,
+        code: "CHAT_STORAGE_FULL",
+      });
+    } finally {
+      delete process.env.CHAT_ATTACHMENTS_ORG_QUOTA_MB;
+    }
+    // A refused attachment never leaves a half message behind.
+    const n = await q(`SELECT count(*)::int AS n FROM chat_messages m LEFT JOIN chat_attachments a ON a.message_id = m.id WHERE m.body LIKE '📷%' AND a.id IS NULL`);
+    expect(n[0].n).toBe(0);
+  });
+
+  it("pièces jointes non modifiables (trigger) ; affectation suspendue = plus d'accès au canal de la succursale", async () => {
+    await expect(q(`UPDATE chat_attachments SET file_name = 'x'`)).rejects.toThrow();
+    await expect(q(`DELETE FROM chat_attachments`)).rejects.toThrow();
+    const sent = await sendMessage(cashier, { channel: `branch:${centre}`, attachment: { name: "caisse.png", dataUrl: b64(PNG, "image/png") } });
+    await setAssignmentStatus(owner, { userId: cashierId, branchId: centre, status: "suspended", reason: "test" });
+    await expect(getAttachment(cashier, sent.attachment!.id)).rejects.toMatchObject({ status: 403 });
+    await setAssignmentStatus(owner, { userId: cashierId, branchId: centre, status: "active" });
+    expect((await getAttachment(cashier, sent.attachment!.id)).mime).toBe("image/png");
+  });
+});
+
