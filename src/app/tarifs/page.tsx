@@ -135,6 +135,9 @@ export default async function PricingPage() {
             VANNY passe en <b>lecture seule</b> : vous voyez et exportez toujours vos données, mais vous ne pouvez plus vendre. Rien n’est
             effacé : tout revient dès le paiement.
           </Faq>
+          <Faq q="Si je paie pendant l’essai, je perds mes jours gratuits ?">
+            Non. Les jours gratuits qui restent sont gardés : le mois payé commence à la fin de l’essai.
+          </Faq>
           <Faq q="Puis-je changer de formule ?">
             Oui, à tout moment, au moment de payer. Si vous ajoutez une activité, l’application vous propose la bonne formule.
           </Faq>
