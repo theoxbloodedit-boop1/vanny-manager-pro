@@ -273,3 +273,27 @@ describe("settings", () => {
     await expect(updateCrmSettings(adminH, { ...settings, graceDays: 500 })).rejects.toThrow();
   });
 });
+
+describe("paying during the free trial keeps the remaining free days", () => {
+  it("1 month paid on day 5 of the trial → ends 1 month AFTER the trial end", async () => {
+    const trialEnd = new Date(Date.now() + 10 * 86_400_000);
+    trialEnd.setMilliseconds(0);
+    await admin.query(`UPDATE subscriptions SET current_period_end = $2, status = 'trialing' WHERE org_id = $1`, [orgId, trialEnd]);
+    await recordPayment(adminH, orgId, { amount: 5, currency: "USD", method: "mpesa", months: 1, reference: "TRIAL-EARLY" });
+    const r = await admin.query(`SELECT status, current_period_end FROM subscriptions WHERE org_id = $1`, [orgId]);
+    const expected = new Date(trialEnd);
+    expected.setUTCMonth(expected.getUTCMonth() + 1);
+    expect(r.rows[0].status).toBe("active");
+    expect(Math.abs(new Date(r.rows[0].current_period_end).getTime() - expected.getTime())).toBeLessThan(3 * 86_400_000);
+    expect(new Date(r.rows[0].current_period_end).getTime()).toBeGreaterThan(trialEnd.getTime() + 27 * 86_400_000);
+  });
+
+  it("an EXPIRED trial: the paid month starts today", async () => {
+    await admin.query(`UPDATE subscriptions SET current_period_end = now() - interval '3 days', status = 'trialing' WHERE org_id = $1`, [orgId]);
+    await recordPayment(adminH, orgId, { amount: 5, currency: "USD", method: "mpesa", months: 1, reference: "TRIAL-LATE" });
+    const r = await admin.query(`SELECT current_period_end FROM subscriptions WHERE org_id = $1`, [orgId]);
+    const days = (new Date(r.rows[0].current_period_end).getTime() - Date.now()) / 86_400_000;
+    expect(days).toBeGreaterThan(27);
+    expect(days).toBeLessThan(32);
+  });
+});

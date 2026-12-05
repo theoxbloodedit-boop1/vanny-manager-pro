@@ -1123,7 +1123,7 @@ export async function ensureOrgBilling(db: AuthDb, orgId: string): Promise<void>
 /**
  * THE subscription renewal, shared by the console (manual payment) and the
  * online payment (SasPay): renews the period (from its end when still paid
- * up, from now otherwise), optional plan change, append-only payment row and
+ * up or still in the free trial, from now otherwise), optional plan change, append-only payment row and
  * billing event — all inside the CALLER's transaction. The caller then runs
  * `syncBillingLocks` (lifts the automatic read-only).
  */
@@ -1132,8 +1132,11 @@ export async function applySubscriptionPayment(tx: AuthTx, settings: CrmSettings
   const sub = (await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1).for("update"))[0];
   if (!sub) throw new ApiError(409, "NO_SUBSCRIPTION", "Abonnement introuvable.");
   const paidUp = sub.status === "active" && sub.currentPeriodEnd.getTime() > now.getTime();
+  // Paying DURING the free trial never costs the remaining free days: the
+  // paid months start when the trial ends (15-day promise, B5).
+  const trialLeft = sub.status === "trialing" && sub.currentPeriodEnd.getTime() > now.getTime();
   const newStart = paidUp ? sub.currentPeriodStart : now;
-  const newEnd = addMonths(paidUp ? sub.currentPeriodEnd : now, input.months);
+  const newEnd = addMonths(paidUp || trialLeft ? sub.currentPeriodEnd : now, input.months);
   const newPlan = input.plan ?? sub.plan;
   const planDef = planFor(settings, newPlan)!;
   const planChanged = newPlan !== sub.plan;

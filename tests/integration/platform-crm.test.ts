@@ -260,6 +260,9 @@ describe("payments", () => {
   });
 
   it("records a payment: subscription active for 1 month, ledger + payment rows in one go", async () => {
+    // Trial already over → the paid month starts today (paying DURING a trial
+    // keeps the free days: covered in crm-access.test.ts).
+    await admin.query(`UPDATE subscriptions SET current_period_end = now() - interval '1 day' WHERE org_id = $1`, [orgA.orgId]);
     const before = Date.now();
     const r = await recordPayment(adminH, orgA.orgId, {
       amount: 25,

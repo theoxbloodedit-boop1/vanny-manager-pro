@@ -249,7 +249,7 @@ function PayForm({ page }: { page: BillingPage }) {
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
             {sub.trialing
-              ? "Payez avant la fin de l’essai pour continuer sans interruption. Le temps payé s’ajoute à la suite."
+              ? "Payez avant la fin de l’essai pour continuer sans interruption. Vos jours gratuits restants sont gardés : le temps payé commence après l’essai."
               : "Le temps payé s’ajoute à la fin de votre abonnement : vous ne perdez aucun jour."}
           </p>
         </section>
