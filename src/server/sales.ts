@@ -16,6 +16,7 @@ import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
 import { parseRoleList } from "./rbac/permissions";
 import { lockProduct } from "./inventory";
+import { money, notifyLowStock, notifySafe, SUPERVISORS } from "./notifications";
 import { planStockMovements, resolveSaleLines, reverseSaleMovements } from "./sale-lines";
 
 /**
@@ -442,6 +443,26 @@ export async function createSale(headers: Headers, raw: unknown) {
       detail: { saleId: saleRow!.id, totalMinor, discountMinor, currency: body.currency, paymentMethod: body.paymentMethod, promotionName, itemCount: body.items.length, hasPriceOverride },
     });
 
+    // 0023 — notifications (never block the sale: notifySafe uses a savepoint).
+    await notifyLowStock(db, orgId, body.branchId, plannedMovements.map((m) => ({ productId: m.productId, qtyDelta: m.qtyDelta })));
+    if (body.paymentMethod === "credit") {
+      await notifySafe(db, {
+        orgId, type: "sale.credit",
+        title: `Vente à crédit : ${money(totalMinor - discountMinor, body.currency)}`,
+        body: `Par ${sellerName}. À encaisser plus tard.`,
+        link: "/admin?section=credits",
+        permission: SUPERVISORS, branchId: body.branchId, excludeUserId: userId,
+      });
+    } else {
+      await notifySafe(db, {
+        orgId, type: "sale.created",
+        title: `Vente : ${money(totalMinor - discountMinor, body.currency)}`,
+        body: `Par ${sellerName} · ${body.items.length} article(s)`,
+        link: "/admin?section=sales",
+        permission: "members.invite", branchId: body.branchId, excludeUserId: userId,
+      });
+    }
+
     return {
       saleId: saleRow!.id,
       totalMinor,
@@ -644,7 +665,7 @@ function periodStart(period: string | null, timeZone: string): Date | null {
  *
  * Permission : `sales.cancel`.
  */
-export async function cancelSale(headers: Headers, saleId: string) {
+export async function cancelSale(headers: Headers, saleId: string, reason?: string) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "sales.cancel" });
@@ -722,7 +743,14 @@ export async function cancelSale(headers: Headers, saleId: string) {
         .where(and(eq(customers.id, sale.customerId), eq(customers.orgId, orgId)));
     }
 
-    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente annulée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente annulée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor), reason: reason ?? null } });
+    await notifySafe(db, {
+      orgId, type: "sale.cancelled",
+      title: `Vente annulée : ${money(Number(sale.totalMinor) - Number(sale.discountMinor), sale.currency)}`,
+      body: reason ? `Motif : ${reason}` : "Aucun motif indiqué.",
+      link: "/admin?section=sales",
+      permission: SUPERVISORS, branchId: sale.branchId, excludeUserId: userId,
+    });
     return { ok: true, saleId, status: "voided" as const };
   });
 }
@@ -736,7 +764,7 @@ export async function cancelSale(headers: Headers, saleId: string) {
  *
  * Permission : `sales.refund`.
  */
-export async function refundSale(headers: Headers, saleId: string) {
+export async function refundSale(headers: Headers, saleId: string, reason?: string) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "sales.refund" });
@@ -815,7 +843,14 @@ export async function refundSale(headers: Headers, saleId: string) {
         .where(and(eq(customers.id, sale.customerId), eq(customers.orgId, orgId)));
     }
 
-    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente remboursée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor) } });
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Vente remboursée", detail: { saleId, totalMinor: Number(sale.totalMinor) - Number(sale.discountMinor), reason: reason ?? null } });
+    await notifySafe(db, {
+      orgId, type: "sale.cancelled",
+      title: `Vente remboursée : ${money(Number(sale.totalMinor) - Number(sale.discountMinor), sale.currency)}`,
+      body: reason ? `Motif : ${reason}` : "Aucun motif indiqué.",
+      link: "/admin?section=sales",
+      permission: SUPERVISORS, branchId: sale.branchId, excludeUserId: userId,
+    });
     return { ok: true, saleId, status: "refunded" as const };
   });
 }

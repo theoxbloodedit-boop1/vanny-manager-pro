@@ -78,6 +78,8 @@ import {
   type AdminSection,
 } from "@/components/admin/sidebar";
 import { AnimatePresence, motion } from "framer-motion";
+import { MemberBlockedScreen, TeamBar } from "@/components/team-bar";
+import { NotificationPrefsPanel, PosModePanel, TeamControlsPanel } from "@/components/team-panel";
 
 /**
  * ADR-0020 — ADMIN DASHBOARD (redesign).
@@ -113,9 +115,12 @@ interface Me {
     brandName: string | null;
     logoUrl: string | null;
     brandColor: string | null;
+    posMode?: "free" | "simple" | "expert";
   } | null;
   role?: string | null;
   permissions?: string[];
+  memberStatus?: "active" | "suspended" | "removed";
+  notificationMutes?: string[];
   organizations?: Array<{
     id: string;
     name: string;
@@ -353,6 +358,10 @@ export default function AdminPage() {
     );
   }
 
+  if (me.data.memberStatus && me.data.memberStatus !== "active") {
+    return <MemberBlockedScreen status={me.data.memberStatus} onSignOut={() => void signOut().then(() => router.replace("/auth"))} />;
+  }
+
   const org = me.data.organization;
   // Gate UI on the server's effective permission set (not role names) so a
   // manager — who holds no members.*/branches.manage/categories.manage right —
@@ -405,6 +414,11 @@ export default function AdminPage() {
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {/* 0023 — chat + notifications, always one tap away */}
+        <div className="sticky top-0 z-40 flex h-14 items-center justify-end gap-2 border-b border-border bg-background/95 px-4 backdrop-blur sm:px-6">
+          <p className="mr-auto truncate text-sm font-bold lg:hidden">{brandName}</p>
+          <TeamBar compact />
+        </div>
         {/* Mobile nav */}
         <AdminMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
 
@@ -527,7 +541,17 @@ export default function AdminPage() {
                       { id: "branding" as AdminSection, label: "Identité", icon: Palette },
                       { id: "overview" as AdminSection, label: "Vue d’ensemble", icon: KeyRound },
                     ]
-                  ).filter((q) => q.id !== "clients" || perms.includes("customers.view")).map((q) => {
+                  ).filter((q) => {
+                    // R7 — never offer a section the role cannot open.
+                    const need: Partial<Record<AdminSection, string[]>> = {
+                      catalog: ["products.view"], stock: ["inventory.view"], rapports: ["reports.view"],
+                      clients: ["customers.view"], vault: ["vault.view"], expenses: ["expenses.view"],
+                      suppliers: ["suppliers.view"], sync: ["audit.view"], activity: ["audit.view"],
+                      team: ["members.invite", "members.manage"], branches: ["branches.manage"], branding: ["org.settings.manage"],
+                    };
+                    const req = need[q.id];
+                    return !req || req.some((p) => perms.includes(p));
+                  }).map((q) => {
                     const Icon = q.icon;
                     return (
                       <button
@@ -545,6 +569,7 @@ export default function AdminPage() {
                   })}
                 </div>
               </Card>
+              {!canTheme && <NotificationPrefsPanel mutes={me.data.notificationMutes ?? []} />}
             </div>
           )}
 
@@ -642,6 +667,15 @@ export default function AdminPage() {
                     </ul>
                   )}
                 </Card>
+              )}
+
+              {canManageMembers && (
+                <TeamControlsPanel
+                  members={members.data ?? []}
+                  branches={branches.data ?? []}
+                  meId={me.data.user?.id ?? ""}
+                  currency={org.baseCurrency}
+                />
               )}
 
               {canInvite && (
@@ -1031,6 +1065,8 @@ export default function AdminPage() {
             <div className="space-y-5">
               <div><h1 className="text-lg font-extrabold tracking-tight">Paramètres entreprise</h1><p className="text-sm text-muted-foreground">Réglages de calendrier appliqués aux rapports de toute l’organisation.</p></div>
               <OrganizationTimezonePanel timezone={me.data.organization.timezone ?? "Africa/Kinshasa"} />
+              <PosModePanel value={me.data.organization.posMode ?? "free"} />
+              <NotificationPrefsPanel mutes={me.data.notificationMutes ?? []} />
             </div>
           ) : null}
 

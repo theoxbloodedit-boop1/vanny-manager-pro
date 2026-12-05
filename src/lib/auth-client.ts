@@ -95,6 +95,35 @@ export async function signUpPhone(input: {
   return { ok: true };
 }
 
+/**
+ * Runtime caches (Serwist defaultCache) that can hold user-specific responses
+ * (/api/*, pages, RSC payloads). Static assets and the precache are kept.
+ */
+const USER_CACHE_NAMES = /^(apis|others|pages|pages-rsc|pages-rsc-prefetch|next-data|cross-origin)$/;
+
+/** Audit F3: drop cached API/page responses so the next person on this device sees nothing of the previous one. */
+export async function purgeUserCaches(): Promise<void> {
+  if (typeof caches === "undefined") return;
+  try {
+    const names = await caches.keys();
+    await Promise.all(names.filter((n) => USER_CACHE_NAMES.test(n)).map((n) => caches.delete(n)));
+  } catch {
+    // Cache Storage unavailable (private mode, old browser): nothing to purge.
+  }
+}
+
+/**
+ * Sign out, purge user caches, then hard-reload to /auth. The full reload wipes
+ * the in-memory React Query cache (identity, role, org) so a shared shop phone
+ * never shows the previous user's data or routes the next user by the old role.
+ * The offline sales queue is per user (localStorage key includes the user id)
+ * and is intentionally kept: it syncs when that user signs in again.
+ */
 export async function signOut(): Promise<void> {
-  await call("/sign-out", { method: "POST", body: "{}" });
+  try {
+    await call("/sign-out", { method: "POST", body: "{}" });
+  } finally {
+    await purgeUserCaches();
+    if (typeof window !== "undefined") window.location.replace("/auth");
+  }
 }

@@ -34,6 +34,8 @@ export const organizations = pgTable(
     /** CDF has no sub-unit in practice; merchants round change to 50 or 100. */
     fxRoundingStepCdf: integer("fx_rounding_step_cdf").notNull().default(100),
     timezone: text("timezone").notNull().default("Africa/Kinshasa"),
+    /** 0023 — point-of-sale mode chosen by the Owner: free | simple | expert. */
+    posMode: text("pos_mode").notNull().default("free"),
     /**
      * Access state, maintained by the PLATFORM only (migration 0021 trigger
      * refuses any change from a tenant connection):

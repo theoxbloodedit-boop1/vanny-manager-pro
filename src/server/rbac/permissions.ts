@@ -155,7 +155,8 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   owner: ALL,
   admin: ADMIN,
   manager: MANAGER,
-  cashier: ["cash.open", "cash.close", "cash.view", "sales.create", "sales.view", "customers.view", "customers.manage"],
+  // 0023: a cashier SELLS — the POS catalogue needs products.view (audit R1).
+  cashier: ["cash.open", "cash.close", "cash.view", "sales.create", "sales.view", "customers.view", "customers.manage", "products.view"],
   seller: ["sales.create", "sales.view", "customers.view", "customers.manage", "products.view", "inventory.view"],
   stock_manager: [
     "inventory.view",
@@ -201,4 +202,66 @@ export function parseRoleList(role: string): Role[] {
 /** True if ANY of the (possibly multiple) roles grants the permission. */
 export function roleHasPermission(role: string, permission: Permission): boolean {
   return parseRoleList(role).some((r) => roleSets[r].has(permission));
+}
+
+/**
+ * 0023 — Permissions the Owner may switch on or off for ONE person, on top of
+ * the role ("droits à la carte"). Org-management powers (members.manage,
+ * org.settings.manage, branches.manage, vault.manage…) are deliberately NOT
+ * delegable this way: they stay tied to the Owner / Admin roles.
+ */
+export const DELEGABLE_PERMISSIONS = [
+  "sales.discount",
+  "sales.credit",
+  "sales.price_override",
+  "sales.cancel",
+  "sales.refund",
+  "reports.view",
+  "reports.export",
+  "products.create",
+  "products.update",
+  "categories.manage",
+  "promotions.manage",
+  "inventory.view",
+  "inventory.adjust",
+  "inventory.transfer",
+  "customers.manage",
+  "suppliers.view",
+  "suppliers.manage",
+  "expenses.create",
+  "expenses.view",
+  "cash.open",
+  "cash.close",
+  "cash.view",
+  "vault.view",
+  "vault.deposit",
+] as const satisfies readonly Permission[];
+
+export type DelegablePermission = (typeof DELEGABLE_PERMISSIONS)[number];
+
+const delegableSet: ReadonlySet<string> = new Set(DELEGABLE_PERMISSIONS);
+
+export function isDelegable(p: string): p is DelegablePermission {
+  return delegableSet.has(p);
+}
+
+/** Per-member adjustments decided by the Owner (member_controls row). */
+export interface MemberAdjustments {
+  grants?: readonly string[] | null;
+  denies?: readonly string[] | null;
+}
+
+/**
+ * Effective permissions = role permissions + delegable grants − delegable
+ * denies. The Owner can never be restricted (an org must keep one person with
+ * every power), and unknown / non-delegable codes are ignored.
+ */
+export function effectivePermissions(role: string, adj?: MemberAdjustments | null): Set<Permission> {
+  const roles = parseRoleList(role);
+  const out = new Set<Permission>();
+  for (const r of roles) for (const p of ROLE_PERMISSIONS[r]) out.add(p);
+  if (roles.includes("owner") || !adj) return out;
+  for (const g of adj.grants ?? []) if (isDelegable(g)) out.add(g);
+  for (const d of adj.denies ?? []) if (isDelegable(d)) out.delete(d);
+  return out;
 }

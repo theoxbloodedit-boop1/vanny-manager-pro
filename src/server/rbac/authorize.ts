@@ -1,12 +1,13 @@
 import { eq, and } from "drizzle-orm";
 import type { TenantDb } from "../../db/tenant";
 import { members, users } from "../../db/schema/auth";
+import { memberControls } from "../../db/schema/team";
 import { branchAccess } from "../../db/schema/org";
 import { enforceOrgAccess, OrgAccessError } from "../access";
 import {
   BRANCH_SCOPED,
   parseRoleList,
-  roleHasPermission,
+  effectivePermissions,
   type Permission,
   type Role,
 } from "./permissions";
@@ -30,7 +31,8 @@ export class AuthorizationError extends Error {
     | "NO_BRANCH_ACCESS"
     | "APPROVAL_REVOKED"
     | "ORG_READ_ONLY"
-    | "ORG_SUSPENDED";
+    | "ORG_SUSPENDED"
+    | "MEMBER_SUSPENDED";
   readonly status = 403;
   constructor(reason: AuthorizationError["reason"], message: string) {
     super(message);
@@ -104,12 +106,35 @@ async function ensureApprovalInEffect(db: TenantDb, userId: string): Promise<voi
   }
 }
 
+/**
+ * 0023 — membership + Owner decisions for this person (status, à-la-carte
+ * permissions). No member_controls row = active, role defaults.
+ */
+export async function resolveMembership(db: TenantDb, userId: string) {
+  const rows = await db
+    .select({
+      memberId: members.id,
+      role: members.role,
+      status: memberControls.status,
+      grants: memberControls.permissionGrants,
+      denies: memberControls.permissionDenies,
+    })
+    .from(members)
+    .leftJoin(memberControls, eq(memberControls.memberId, members.id))
+    .where(eq(members.userId, userId))
+    .limit(1);
+  const r = rows[0];
+  if (!r) return null;
+  return { memberId: r.memberId, role: r.role, status: r.status ?? "active", grants: r.grants ?? [], denies: r.denies ?? [] };
+}
+
 export async function authorize(
   db: TenantDb,
   ctx: AuthzContext,
 ): Promise<Role> {
-  const roleStr = await resolveRole(db, ctx.userId);
-  if (roleStr === null) {
+  const membership = await resolveMembership(db, ctx.userId);
+  const roleStr = membership?.role ?? null;
+  if (roleStr === null || !membership) {
     throw new AuthorizationError(
       "NOT_A_MEMBER",
       "Vous n’êtes pas membre de cette organisation.",
@@ -121,9 +146,19 @@ export async function authorize(
   const roles = parseRoleList(roleStr);
   if (!roles.includes("owner")) {
     await ensureApprovalInEffect(db, ctx.userId);
+    // 0023 — a suspended / removed employee is blocked on EVERY action,
+    // immediately (no reconnection needed). The Owner can never be suspended.
+    if (membership.status !== "active") {
+      throw new AuthorizationError(
+        "MEMBER_SUSPENDED",
+        membership.status === "removed"
+          ? "Votre accès à cette entreprise a été retiré par le propriétaire."
+          : "Votre accès est suspendu par le propriétaire. Contactez-le pour le réactiver.",
+      );
+    }
   }
 
-  if (!roleHasPermission(roleStr, ctx.permission)) {
+  if (!effectivePermissions(roleStr, membership).has(ctx.permission)) {
     throw new AuthorizationError(
       "FORBIDDEN",
       `Le rôle n’autorise pas : ${ctx.permission}`,

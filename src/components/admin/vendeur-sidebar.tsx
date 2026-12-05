@@ -2,6 +2,8 @@
 
 import {
   LayoutDashboard,
+  Banknote,
+  Bell,
   Boxes,
   LogOut,
   Package,
@@ -29,7 +31,9 @@ export type VendeurSection =
   | "clients"
   | "performance"
   | "catalogue"
-  | "stock";
+  | "stock"
+  | "caisse"
+  | "notifications";
 
 interface NavItem {
   id: VendeurSection;
@@ -48,6 +52,8 @@ const NAV: NavItem[] = [
   // but not browse the catalogue) must not see this section.
   { id: "catalogue", label: "Catalogue", icon: Package, perm: ["products.view"] },
   { id: "stock", label: "Stock (lecture seule)", icon: Boxes, perm: ["inventory.view"] },
+  { id: "caisse", label: "Ma caisse", icon: Banknote, perm: ["cash.open", "cash.view"] },
+  { id: "notifications", label: "Notifications", icon: Bell },
 ];
 
 function canSee(item: NavItem, permissions: string[]): boolean {

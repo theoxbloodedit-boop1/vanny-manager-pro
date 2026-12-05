@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import {
   useQuery,
@@ -54,8 +54,10 @@ import { buildInvoicePdf, shareInvoicePdf, type InvoiceData } from "@/lib/invoic
 import { readApiResponse } from "@/lib/api-response";
 import { removeSyncedSale } from "@/lib/sales-queue";
 import { findBarcodeMatch } from "@/lib/barcode-match";
-import { formatMinor } from "@/lib/money";
+import { CURRENCY_EXPONENTS, formatMinor } from "@/lib/money";
 import { lineTotalMinor, toMilli } from "@/lib/catalog-units";
+import { MemberBlockedScreen, TeamBar } from "@/components/team-bar";
+import { signOut } from "@/lib/auth-client";
 
 interface Branch {
   id: string;
@@ -163,21 +165,64 @@ const PAYMENT_METHODS: Array<{ value: string; label: string }> = [
   { value: "credit", label: "Crédit client" },
 ];
 
-/** Queue hors-ligne : ventes enregistrées sans réseau, synchronisées au rebond. */
-const QUEUE_KEY = "vanny:sales-queue:v1";
+/**
+ * Queue hors-ligne : ventes enregistrées sans réseau, synchronisées au rebond.
+ * 0023 — Y1 : une file PAR UTILISATEUR (un téléphone partagé ne mélange plus
+ * les ventes de deux vendeurs). L'ancienne file commune (v1) est reprise une
+ * seule fois par le premier utilisateur connecté — comme avant — puis vidée.
+ */
+const LEGACY_QUEUE_KEY = "vanny:sales-queue:v1";
+const queueKey = (userId: string) => `vanny:sales-queue:v2:${userId}`;
+const failedKey = (userId: string) => `vanny:sales-failed:v2:${userId}`;
 
-function readQueue(): PendingSale[] {
+/** A queued sale the server refused (stock, rights…): kept, never lost, shown to the seller. */
+interface FailedSale extends PendingSale {
+  failedAt: string;
+  reason: string;
+}
+
+function readList<T>(key: string): T[] {
   if (typeof window === "undefined") return [];
   try {
-    return JSON.parse(window.localStorage.getItem(QUEUE_KEY) ?? "[]") as PendingSale[];
+    const v = JSON.parse(window.localStorage.getItem(key) ?? "[]") as unknown;
+    return Array.isArray(v) ? (v as T[]) : [];
   } catch {
     return [];
   }
 }
-
-function writeQueue(items: PendingSale[]) {
+function writeList<T>(key: string, items: T[]) {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(QUEUE_KEY, JSON.stringify(items));
+  if (items.length === 0) window.localStorage.removeItem(key);
+  else window.localStorage.setItem(key, JSON.stringify(items));
+}
+function readQueue(userId: string): PendingSale[] {
+  if (!userId) return [];
+  const legacy = readList<PendingSale>(LEGACY_QUEUE_KEY);
+  if (legacy.length > 0) {
+    const own = readList<PendingSale>(queueKey(userId));
+    const keys = new Set(own.map((x) => x.idempotencyKey));
+    writeList(queueKey(userId), [...own, ...legacy.filter((x) => !keys.has(x.idempotencyKey))]);
+    writeList(LEGACY_QUEUE_KEY, []);
+  }
+  return readList<PendingSale>(queueKey(userId));
+}
+function writeQueue(userId: string, items: PendingSale[]) {
+  if (userId) writeList(queueKey(userId), items);
+}
+
+/** POST one queued sale; tells a network problem apart from a refusal. */
+async function syncOneSale(sale: PendingSale): Promise<{ ok: true } | { ok: false; retry: boolean; message: string }> {
+  try {
+    const res = await fetch("/api/sales", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(sale) });
+    if (res.ok) return { ok: true };
+    const data = (await res.json().catch(() => ({}))) as { message?: string };
+    // 4xx = refused for good (stock, rights, validation) → do not block the queue.
+    // 401/408/429 and 5xx = temporary → retry later.
+    const retry = res.status >= 500 || res.status === 401 || res.status === 408 || res.status === 429;
+    return { ok: false, retry, message: data.message || `Refusée par le serveur (HTTP ${res.status})` };
+  } catch {
+    return { ok: false, retry: true, message: "Réseau indisponible" };
+  }
 }
 
 async function getJson<T>(path: string): Promise<T> {
@@ -198,9 +243,14 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 export default function SalesPage() {
   const qc = useQueryClient();
   const router = useRouter();
-  const [saleMode, setSaleMode] = useState<"simple" | "expert">("simple");
+  // 0023 — the seller's own choice (remembered on this device); the Owner may impose it.
+  const [modePref, setModePref] = useState<"simple" | "expert" | null>(null);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [received, setReceived] = useState("");
+  const [showCustomer, setShowCustomer] = useState(false);
+  const [lastSaleNotice, setLastSaleNotice] = useState("");
 
-  const [branchId, setBranchId] = useState("");
+  const [pickedBranchId, setBranchId] = useState("");
   const [cart, setCart] = useState<SaleItem[]>([]);
   const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({});
   const [promotionId, setPromotionId] = useState("");
@@ -222,9 +272,11 @@ export default function SalesPage() {
   const [online, setOnline] = useState<boolean>(
     () => (typeof navigator === "undefined" ? true : navigator.onLine),
   );
-  const [pendingCount, setPendingCount] = useState<number>(
-    () => (typeof window === "undefined" ? 0 : readQueue().length),
-  );
+  // 0023 — queue counters are derived from localStorage (per user); bump to refresh.
+  const [queueTick, setQueueTick] = useState(0);
+  const bumpQueue = useCallback(() => setQueueTick((t) => t + 1), []);
+  const [syncing, setSyncing] = useState(false);
+  const queueOwner = useRef("");
   const [lastInvoice, setLastInvoice] = useState<{ data: InvoiceData; pdf: Blob } | null>(null);
   const [sendingInvoice, setSendingInvoice] = useState(false);
   const [actionError, setActionError] = useState<string>("");
@@ -234,20 +286,43 @@ export default function SalesPage() {
 
   // Synchronise la queue hors-ligne au rebond de la connexion (dans un callback
   // d'evenement, pas dans le corps de l'effect, pour eviter les renders en cascade).
+  // 0023 — Y2 : une vente refusée (4xx) ne bloque plus toute la file : elle
+  // passe dans « Ventes refusées » (jamais perdue) et le propriétaire est
+  // prévenu ; une panne réseau/serveur arrête la passe et on réessaie plus tard.
+  const flushing = useRef(false);
   const flushQueue = useCallback(async () => {
-    const queue = readQueue();
+    const uid = queueOwner.current;
+    if (!uid || flushing.current) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    const queue = readQueue(uid);
     if (queue.length === 0) return;
-    setPendingCount(queue.length);
-    for (const sale of queue) {
-      try {
-        await postJson("/api/sales", sale);
-        writeQueue(removeSyncedSale(readQueue(), sale.idempotencyKey));
-      } catch {
-        break;
+    flushing.current = true;
+    await Promise.resolve();
+    setSyncing(true);
+    const refused: FailedSale[] = [];
+    try {
+      for (const sale of queue) {
+        const r = await syncOneSale(sale);
+        if (r.ok) {
+          writeQueue(uid, removeSyncedSale(readQueue(uid), sale.idempotencyKey));
+        } else if (r.retry) {
+          break;
+        } else {
+          refused.push({ ...sale, failedAt: new Date().toISOString(), reason: r.message });
+          writeQueue(uid, removeSyncedSale(readQueue(uid), sale.idempotencyKey));
+        }
       }
+      if (refused.length > 0) {
+        writeList(failedKey(uid), [...readList<FailedSale>(failedKey(uid)), ...refused]);
+        await postJson("/api/notifications/sync-failed", { count: refused.length, reason: refused[0]!.reason.slice(0, 300) }).catch(() => undefined);
+      }
+    } finally {
+      flushing.current = false;
+      setSyncing(false);
+      bumpQueue();
     }
-    setPendingCount(readQueue().length);
-  }, []);
+    void qc.invalidateQueries({ queryKey: ["sales"] });
+  }, [bumpQueue, qc]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -288,15 +363,43 @@ export default function SalesPage() {
 
   const me = useQuery<{
     authenticated?: boolean;
-    user?: { name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
+    user?: { id?: string; name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
     role?: string | null;
     permissions?: string[];
-    organization?: { name?: string; brandName?: string | null } | null;
+    organization?: { name?: string; brandName?: string | null; posMode?: "free" | "simple" | "expert" } | null;
     access?: ClientAccess | null;
+    memberStatus?: "active" | "suspended" | "removed";
   }>({
     queryKey: ["me"],
     queryFn: () => getJson("/api/me"),
   });
+  const uid = me.data?.user?.id ?? "";
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pendingCount = useMemo(() => (uid ? readQueue(uid).length : 0), [uid, queueTick]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const failedSales = useMemo(() => (uid ? readList<FailedSale>(failedKey(uid)) : []), [uid, queueTick]);
+  // 0023 — Y3 : la file se synchronise à l'ouverture, toutes les 30 s et au retour du réseau.
+  useEffect(() => {
+    queueOwner.current = uid;
+    if (!uid) return;
+    const first = window.setTimeout(() => {
+      bumpQueue();
+      void flushQueue();
+    }, 0);
+    const timer = window.setInterval(() => void flushQueue(), 30_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [uid, bumpQueue, flushQueue]);
+  const orgName = me.data?.organization?.brandName || me.data?.organization?.name || "VANNY";
+  const perms = me.data?.permissions ?? [];
+  const canCancelSale = perms.includes("sales.cancel");
+  const canRefundSale = perms.includes("sales.refund");
+  // E7 — a seller sees HIS recent sales; supervisors see the whole branch.
+  const seesAllSales = canCancelSale || perms.includes("reports.view");
+  // 0023 — sale rhythm: imposed by the Owner, or the seller's own last choice.
+  const forcedMode = me.data?.organization?.posMode === "simple" || me.data?.organization?.posMode === "expert" ? me.data.organization.posMode : null;
   const canUseProtectedOperations = Boolean(
     me.data && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
   );
@@ -308,6 +411,25 @@ export default function SalesPage() {
     queryKey: ["branches"],
     queryFn: () => getJson<Branch[]>("/api/branches"),
   });
+  // S1 — a single branch is selected automatically (no useless step).
+  const onlyOneBranch = branches.data?.length === 1;
+  const branchId = pickedBranchId || (onlyOneBranch ? branches.data![0]!.id : "");
+  const saleMode: "simple" | "expert" = forcedMode ?? modePref ?? "simple";
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const v = window.localStorage.getItem("vanny:pos-mode");
+      if (v === "simple" || v === "expert") setModePref(v);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, []);
+  const chooseMode = (m: "simple" | "expert") => {
+    setModePref(m);
+    try {
+      window.localStorage.setItem("vanny:pos-mode", m);
+    } catch {
+      /* private mode: choice kept for this visit only */
+    }
+  };
   // 0022 — stock shown for the SELECTED branch (a shared product has one stock per branch).
   const products = useQuery<Product[]>({
     queryKey: ["products", "pos", branchId || "all"],
@@ -325,8 +447,8 @@ export default function SalesPage() {
     enabled: canUseProtectedOperations,
   });
   const sales = useQuery<Sale[]>({
-    queryKey: ["sales", branchId || "all"],
-    queryFn: () => getJson<Sale[]>(`/api/sales?branchId=${branchId || ""}&limit=15`),
+    queryKey: ["sales", branchId || "all", seesAllSales ? "all" : "mine"],
+    queryFn: () => getJson<Sale[]>(`/api/sales?branchId=${branchId || ""}&limit=15${seesAllSales ? "" : "&mine=1"}`),
     enabled: Boolean(branchId) && canUseProtectedOperations,
   });
 
@@ -429,8 +551,27 @@ export default function SalesPage() {
   const totalMinor = cart.reduce((sum, c) => sum + lineMinor(c), 0);
   const chosenPromotion = promotions.data?.find((p) => p.id === promotionId);
   const promotionEligibleTotal = chosenPromotion ? cart.filter((c) => !chosenPromotion.productId || c.productId === chosenPromotion.productId).reduce((sum, c) => sum + lineMinor(c), 0) : 0;
-  const discountMinor = chosenPromotion ? (chosenPromotion.kind === "percent" ? Math.floor(promotionEligibleTotal * chosenPromotion.value / 100) : Math.min(promotionEligibleTotal, chosenPromotion.value)) : Math.max(0, Math.min(parseInt(discountInput || "0", 10) || 0, totalMinor));
+  /** Major-unit text typed by a human ("12,50", "5 000") → minor units for the current currency, or null. */
+  const majorTextToMinor = (text: string): number | null => {
+    const n = Number(text.replace(/\s/g, "").replace(",", "."));
+    if (!text.trim() || !Number.isFinite(n) || n < 0) return null;
+    return Math.round(n * 10 ** CURRENCY_EXPONENTS[currency]);
+  };
+  const discountMinor = chosenPromotion ? (chosenPromotion.kind === "percent" ? Math.floor(promotionEligibleTotal * chosenPromotion.value / 100) : Math.min(promotionEligibleTotal, chosenPromotion.value)) : Math.max(0, Math.min(majorTextToMinor(discountInput) ?? 0, totalMinor));
   const paidMinor = Math.max(0, totalMinor - discountMinor);
+  // S5 — cash received → change to give back (never sent to the server, display only).
+  const receivedMinor = majorTextToMinor(received);
+  const changeMinor = receivedMinor === null ? 0 : receivedMinor - paidMinor;
+  const quickAmounts = (() => {
+    const steps = currency === "USD" ? [100, 500, 1000, 2000, 5000, 10000] : [500, 1000, 5000, 10000, 20000, 50000];
+    const out = new Set<number>([paidMinor]);
+    for (const st of steps) out.add(Math.ceil(paidMinor / st) * st);
+    return [...out].filter((v) => v > 0).sort((a, b) => a - b).slice(0, 5);
+  })();
+  const toInput = (minor: number) => {
+    const exp = CURRENCY_EXPONENTS[currency];
+    return exp === 0 ? String(minor) : (minor / 10 ** exp).toFixed(exp);
+  };
 
   const chooseCustomer = (c: Customer) => {
     setCustomerId(c.id);
@@ -468,7 +609,7 @@ export default function SalesPage() {
     const dateLabel = new Date().toLocaleString("fr-FR");
     const total = items.reduce((s, c) => s + lineMinor(c), 0);
     const lines = buildTicket({
-      orgName: "VANNY",
+      orgName,
       branchName,
       dateLabel,
       items: items.map((c) => ({
@@ -478,10 +619,10 @@ export default function SalesPage() {
         total: formatAmount(lineMinor(c)),
       })),
       total: formatAmount(total),
-      payment: "COMPTANT",
+      payment: (PAYMENT_METHODS.find((m) => m.value === paymentMethod)?.label ?? paymentMethod).toUpperCase(),
       seller,
     });
-    await printTicket(printer, "VANNY — Ticket de vente", lines);
+    await printTicket(printer, `${orgName} — Ticket de vente`, lines);
   };
 
   const printMut = useMutation({
@@ -508,11 +649,11 @@ export default function SalesPage() {
 
   // Annulation / remboursement d'une vente récente (PATCH /api/sales/[id]).
   const saleActionMut = useMutation({
-    mutationFn: async ({ id, action }: { id: string; action: "cancel" | "refund" }) => {
+    mutationFn: async ({ id, action, reason }: { id: string; action: "cancel" | "refund"; reason: string }) => {
       const res = await fetch(`/api/sales/${id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action, reason }),
       });
       return readApiResponse(res, "Action impossible");
     },
@@ -524,6 +665,19 @@ export default function SalesPage() {
     },
     onError: (e: Error) => setActionError(e.message),
   });
+
+  /** E1 — explicit confirmation + mandatory reason (kept in the activity log, sent to the owner). */
+  const askSaleAction = (s: Sale, action: "cancel" | "refund") => {
+    const amount = `${formatMinor(Number(s.totalMinor) - Number(s.discountMinor), s.currency as Currency)} ${s.currency}`;
+    const verb = action === "cancel" ? "Annuler" : "Rembourser";
+    const reason = window.prompt(`${verb} la vente de ${amount} ?\nLe stock sera remis en rayon et le propriétaire sera prévenu.\n\nMotif (obligatoire) :`);
+    if (reason === null) return;
+    if (reason.trim().length < 3) {
+      setActionError("Indiquez un motif d’au moins 3 caractères.");
+      return;
+    }
+    saleActionMut.mutate({ id: s.id, action, reason: reason.trim() });
+  };
 
   const saveSaleMut = useMutation({
     mutationFn: async () => {
@@ -554,8 +708,9 @@ export default function SalesPage() {
       const payload: PendingSale = { ...saleDetails, idempotencyKey };
       // Hors-ligne : la vente est enregistrée en attente et synchronisée au rebond.
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        writeQueue([...readQueue(), payload]);
-        setPendingCount(readQueue().length);
+        if (!uid) throw new Error("Session en cours de chargement, réessayez dans un instant.");
+        writeQueue(uid, [...readQueue(uid), payload]);
+        bumpQueue();
         return { queued: true };
       }
       try {
@@ -564,17 +719,27 @@ export default function SalesPage() {
         return result;
       } catch (e) {
         // Erreur réseau (TypeError) : on met en attente pour synchroniser plus tard.
-        if (e instanceof TypeError) {
-          writeQueue([...readQueue(), payload]);
-          setPendingCount(readQueue().length);
+        if (e instanceof TypeError && uid) {
+          writeQueue(uid, [...readQueue(uid), payload]);
+          bumpQueue();
           return { queued: true };
         }
         throw e;
       }
     },
-    onSuccess: async () => {
+    onSuccess: async (result) => {
       checkoutIdempotencyKey.current = null;
       const sold = cart;
+      const changeGiven = changeMinor;
+      setCheckoutOpen(false);
+      setReceived("");
+      setDiscountInput(""); // a manual discount applies to one sale only
+      setShowCustomer(false);
+      setLastSaleNotice(
+        (result as { queued?: boolean } | null)?.queued
+          ? "Vente enregistrée hors-ligne — elle sera envoyée dès le retour du réseau."
+          : `Vente enregistrée ✓${paymentMethod === "cash" && changeGiven > 0 ? ` — monnaie à rendre : ${formatAmount(changeGiven)} ${currency}` : ""}`,
+      );
       const soldCustomer = customerName;
       const soldCustomerPhone = customerPhone;
       setCart([]);
@@ -588,7 +753,7 @@ export default function SalesPage() {
       // Génère automatiquement la facture PDF de la vente.
       const branchName = branches.data?.find((b) => b.id === branchId)?.name ?? "";
       const invoiceData: InvoiceData = {
-        orgName: "VANNY",
+        orgName,
         branchName,
         customerName: soldCustomer,
         customerPhone: soldCustomerPhone,
@@ -621,40 +786,200 @@ export default function SalesPage() {
   if (me.data?.access?.level === "suspended") {
     return <OrgSuspendedScreen access={me.data.access} orgName={me.data.organization?.brandName ?? me.data.organization?.name} />;
   }
+  if (me.data?.memberStatus && me.data.memberStatus !== "active") {
+    return <MemberBlockedScreen status={me.data.memberStatus} onSignOut={() => void signOut().then(() => router.replace("/auth"))} />;
+  }
+
+  const homeHref = /seller|cashier/.test(me.data?.role ?? "") ? "/vendeur" : "/admin";
+  const cartCount = cart.reduce((n, c) => n + (c.decimal ? 1 : c.qty), 0);
+  const creditNeedsCustomer = paymentMethod === "credit" && !customerId && !customerName.trim();
+  const checkoutDisabled = !canUseProtectedOperations || cart.length === 0 || !branchId || (paymentMethod === "credit" && (!canSellOnCredit || creditNeedsCustomer));
+
+  // Shared block: invoice of the last sale (share on WhatsApp / download).
+  const invoiceBlock = lastInvoice ? (
+    <div className="space-y-2 rounded-control bg-success-soft p-3">
+      <p className="flex items-center gap-1.5 text-sm font-bold text-success">
+        <FileText className="size-4" /> Facture PDF générée
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          className="flex-1"
+          loading={sendingInvoice}
+          onClick={async () => {
+            setSendingInvoice(true);
+            try {
+              await shareInvoicePdf(
+                lastInvoice.pdf,
+                lastInvoice.data.customerPhone,
+                `Facture ${lastInvoice.data.orgName}${lastInvoice.data.customerName ? ` — ${lastInvoice.data.customerName}` : ""} — total ${formatMinor(lastInvoice.data.totalMinor - (lastInvoice.data.discountMinor ?? 0), lastInvoice.data.currency as Currency)} ${lastInvoice.data.currency}`,
+              );
+            } finally {
+              setSendingInvoice(false);
+            }
+          }}
+        >
+          <MessageSquare className="size-4" /> Envoyer par WhatsApp
+        </Button>
+        <Button
+          variant="outline"
+          onClick={() => {
+            const url = URL.createObjectURL(lastInvoice.pdf);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "facture.pdf";
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }}
+        >
+          <FileText className="size-4" /> Télécharger
+        </Button>
+      </div>
+    </div>
+  ) : null;
+
+  // S5 — cash received + change (used by the simple checkout AND the expert card).
+  const cashBlock = paymentMethod === "cash" && cart.length > 0 ? (
+    <div className="space-y-2 rounded-control bg-surface-inset p-3">
+      <Field label={`Montant reçu du client (${currency})`} hint="Facultatif — calcule la monnaie à rendre.">
+        <Input inputMode="decimal" value={received} onChange={(e) => setReceived(e.target.value.replace(/[^0-9.,\s]/g, ""))} placeholder={toInput(paidMinor)} aria-label="Montant reçu" />
+      </Field>
+      <div className="flex flex-wrap gap-1.5">
+        {quickAmounts.map((v) => (
+          <button key={v} type="button" onClick={() => setReceived(toInput(v))} className="rounded-pill border border-border bg-surface-raised px-3 py-1 text-xs font-bold tabular-nums hover:bg-surface">
+            {v === paidMinor ? "Exact" : formatAmount(v)}
+          </button>
+        ))}
+      </div>
+      {receivedMinor !== null && (
+        <p className={`flex items-center justify-between text-base font-extrabold ${changeMinor < 0 ? "text-accent" : "text-success"}`} data-testid="change-due">
+          <span>{changeMinor < 0 ? "Il manque" : "Monnaie à rendre"}</span>
+          <span className="tabular-nums">{formatAmount(Math.abs(changeMinor))} {currency}</span>
+        </p>
+      )}
+    </div>
+  ) : null;
+
+  const failedBlock = failedSales.length > 0 ? (
+    <Card title={`${failedSales.length} vente(s) hors-ligne refusée(s)`} subtitle="Le serveur les a refusées à la synchronisation. Elles ne sont pas perdues : corrigez puis refaites-les, ou supprimez-les." icon={CloudOff}>
+      <ul className="divide-y divide-border">
+        {failedSales.map((f) => (
+          <li key={f.idempotencyKey} className="flex items-center justify-between gap-2 py-2">
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold">
+                {f.items.map((i) => `${i.qty}× ${i.name}`).join(", ")}
+              </p>
+              <p className="text-xs text-accent">{f.reason}</p>
+              <p className="text-[0.7rem] text-muted-foreground">{new Date(f.failedAt).toLocaleString("fr-FR")}</p>
+            </div>
+            <div className="flex shrink-0 gap-1">
+              <Button
+                variant="outline"
+                className="h-8 px-2 text-xs"
+                onClick={() => {
+                  writeList(failedKey(uid), failedSales.filter((x) => x.idempotencyKey !== f.idempotencyKey));
+                  writeQueue(uid, [...readQueue(uid), { branchId: f.branchId, currency: f.currency, paymentMethod: f.paymentMethod, idempotencyKey: f.idempotencyKey, ...(f.discountMinor ? { discountMinor: f.discountMinor } : {}), promotionId: f.promotionId, customerId: f.customerId, customerName: f.customerName, customerPhone: f.customerPhone, items: f.items }]);
+                  bumpQueue();
+                  void flushQueue();
+                }}
+              >
+                Réessayer
+              </Button>
+              <Button
+                variant="ghost"
+                className="h-8 px-2 text-xs"
+                onClick={() => {
+                  if (!window.confirm("Supprimer définitivement cette vente refusée de ce téléphone ?")) return;
+                  writeList(failedKey(uid), failedSales.filter((x) => x.idempotencyKey !== f.idempotencyKey));
+                  bumpQueue();
+                }}
+              >
+                Supprimer
+              </Button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </Card>
+  ) : null;
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
+    <div className={`mx-auto max-w-3xl space-y-6 p-4 sm:p-6 ${saleMode === "simple" ? "pb-32" : ""}`}>
       <Reveal>
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2">
               <Store className="size-5 shrink-0 text-primary" />
-              <h1 className="text-lg font-extrabold tracking-tight">Point de vente</h1>
+              <div className="min-w-0">
+                <h1 className="text-lg font-extrabold tracking-tight">Point de vente</h1>
+                <p className="truncate text-xs text-muted-foreground">{orgName}{branchId && branches.data ? ` · ${branches.data.find((b) => b.id === branchId)?.name ?? ""}` : ""}</p>
+              </div>
             </div>
-            <Button type="button" variant="outline" className="shrink-0" onClick={() => router.push("/vendeur")}>
-              <ArrowLeft className="size-4" /> Espace vendeur
-            </Button>
+            <div className="flex shrink-0 items-center gap-2">
+              <TeamBar compact />
+              <Button type="button" variant="outline" className="shrink-0 px-3" onClick={() => router.push(homeHref)} aria-label="Retour au tableau de bord">
+                <ArrowLeft className="size-4" /> <span className="hidden sm:inline">{homeHref === "/vendeur" ? "Espace vendeur" : "Tableau de bord"}</span>
+              </Button>
+            </div>
           </div>
-          <div className="flex rounded-control bg-surface-inset p-1" role="group" aria-label="Mode de vente">
-            <button type="button" aria-pressed={saleMode === "simple"} onClick={() => setSaleMode("simple")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "simple" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente simple</button>
-            <button type="button" aria-pressed={saleMode === "expert"} onClick={() => setSaleMode("expert")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "expert" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente experte</button>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            Vos ventes, votre caisse et votre stock dans votre téléphone.
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Badge tone="primary">Le suivi de vos crédits clients</Badge>
-            <Badge tone="neutral">Un profil pour chaque membre de votre équipe</Badge>
-            <Badge tone="neutral">Imprimante Bluetooth</Badge>
-          </div>
+          {forcedMode ? (
+            <p className="text-xs text-muted-foreground">Mode {forcedMode === "simple" ? "vente simple" : "vente experte"} choisi par le propriétaire.</p>
+          ) : (
+            <div className="flex rounded-control bg-surface-inset p-1" role="group" aria-label="Mode de vente">
+              <button type="button" aria-pressed={saleMode === "simple"} onClick={() => chooseMode("simple")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "simple" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente simple</button>
+              <button type="button" aria-pressed={saleMode === "expert"} onClick={() => chooseMode("expert")} className={`flex-1 rounded-control px-3 py-2 text-sm font-bold transition-colors ${saleMode === "expert" ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>Vente experte</button>
+            </div>
+          )}
+          {saleMode === "expert" && (
+            <>
+              <p className="text-sm text-muted-foreground">
+                Vos ventes, votre caisse et votre stock dans votre téléphone.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Badge tone="primary">Le suivi de vos crédits clients</Badge>
+                <Badge tone="neutral">Un profil pour chaque membre de votre équipe</Badge>
+                <Badge tone="neutral">Imprimante Bluetooth</Badge>
+              </div>
+            </>
+          )}
         </div>
       </Reveal>
 
       <OrgAccessBanner access={me.data?.access} />
       {approvalBlocked && <ApprovalBlockedNotice />}
 
+      {lastSaleNotice && (
+        <div className="flex items-start justify-between gap-3 rounded-card border border-success/40 bg-success-soft p-3" role="status">
+          <p className="text-sm font-bold text-success">{lastSaleNotice}</p>
+          <button type="button" className="text-xs font-semibold text-muted-foreground" onClick={() => setLastSaleNotice("")}>Fermer</button>
+        </div>
+      )}
+      {saleMode === "simple" && invoiceBlock}
+      {failedBlock}
+
+      {/* S3 — simple mode: one compact line (currency, network, sync) instead of the big cash card */}
+      {saleMode === "simple" && (
+        <div className="flex flex-wrap items-center gap-2 rounded-card border border-border bg-surface-raised p-2">
+          <div className="flex rounded-control bg-surface-inset p-0.5" role="group" aria-label="Devise">
+            {CURRENCIES.map((c) => (
+              <button key={c} type="button" disabled={cart.length > 0 && c !== currency} onClick={() => setCurrency(c)} aria-pressed={currency === c} className={`rounded-control px-3 py-1.5 text-xs font-bold disabled:opacity-40 ${currency === c ? "bg-background text-primary shadow-sm" : "text-muted-foreground"}`}>
+                {c}
+              </button>
+            ))}
+          </div>
+          <span className="flex items-center gap-1 text-xs font-semibold">
+            {online ? <CloudCheck className="size-4 text-success" /> : <CloudOff className="size-4 text-warning" />}
+            {online ? "En ligne" : "Hors-ligne"}
+          </span>
+          {pendingCount > 0 && (
+            <Button variant="outline" className="ml-auto h-8 min-h-8 px-3 text-xs" onClick={() => flushQueueMut.mutate()} disabled={!online || syncing}>
+              <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} /> {pendingCount} en attente
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Caisse : devise + statut hors-ligne */}
-      <Reveal delay={0.04}>
+      {saleMode === "expert" && <Reveal delay={0.04}>
         <Card title="Caisse" icon={CircleDollarSign}
           subtitle="USD et CDF gérés séparément — jamais convertis silencieusement.">
           <div className="space-y-3">
@@ -690,19 +1015,19 @@ export default function SalesPage() {
                   variant="outline"
                   className="h-8 px-3 text-xs"
                   onClick={() => flushQueueMut.mutate()}
-                  disabled={!online || flushQueueMut.isPending}
+                  disabled={!online || syncing}
                 >
-                  <RefreshCw className={`size-4 ${flushQueueMut.isPending ? "animate-spin" : ""}`} />
+                  <RefreshCw className={`size-4 ${syncing ? "animate-spin" : ""}`} />
                   Synchroniser ({pendingCount})
                 </Button>
               ) : null}
             </div>
           </div>
         </Card>
-      </Reveal>
+      </Reveal>}
 
-      {/* Sélection de succursale */}
-      <Reveal delay={0.05}>
+      {/* Sélection de succursale (cachée en vente simple quand il n'y en a qu'une) */}
+      {!(saleMode === "simple" && onlyOneBranch) && <Reveal delay={0.05}>
         <Card title="Succursale" icon={Store}>
           <Field label="Point de vente">
             <Select value={branchId} disabled={cart.length > 0} onChange={(e) => setBranchId(e.target.value)}>
@@ -715,7 +1040,7 @@ export default function SalesPage() {
           {cart.length > 0 && <p className="mt-2 text-xs text-muted-foreground">Terminez ou videz le panier avant de changer de succursale.</p>}
           {branches.isError && <div className="mt-2"><ApiErrorText error="Impossible de charger les succursales." /><Button type="button" variant="outline" className="mt-2" onClick={() => void branches.refetch()}>Réessayer</Button></div>}
         </Card>
-      </Reveal>
+      </Reveal>}
 
       {/* Bluetooth imprimante */}
       {saleMode === "expert" && <Reveal delay={0.08}>
@@ -780,7 +1105,8 @@ export default function SalesPage() {
         {/* Catalogue + panier */}
         <div className="space-y-6">
           <Reveal delay={0.1}>
-            <Card title="Catalogue" subtitle="Appuyez sur + pour ajouter au panier." icon={Package}>
+            <Card title="Catalogue" subtitle={saleMode === "simple" ? "Touchez un produit pour l’ajouter." : "Appuyez sur + pour ajouter au panier."} icon={Package}>
+              {saleMode === "simple" && error && <div className="mb-2"><ApiErrorText error={error} /></div>}
               <div className="mb-3 space-y-3">
                 <Field label="Rechercher un produit">
                   <Input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Nom, catégorie ou code-barres…" />
@@ -824,6 +1150,59 @@ export default function SalesPage() {
                 </div>
               ) : visibleProducts.length === 0 ? (
                 <EmptyState icon={Package} title={productSearch ? "Aucun résultat" : "Aucun produit"} hint={productSearch ? "Essayez un autre nom ou code-barres." : "Créez des produits dans l’administration."} />
+              ) : saleMode === "simple" ? (
+                /* S6 — big product tiles: one tap = one more in the basket */
+                <div className="grid max-h-[28rem] grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3" data-testid="pos-tiles">
+                  {visibleProducts.map((p) => {
+                    const blocked = !hasPriceInCurrency(p) || needsVariant(p);
+                    const inCart = cart.filter((c) => c.productId === p.id).reduce((n, c) => n + c.qty, 0);
+                    const stock = stockLabel(p).replace(/^ · /, "");
+                    const sellablePacks = (p.packagings ?? []).filter((k) => k.canSell && packagingPrice(k) !== null);
+                    return (
+                      <div key={p.id} className={`relative flex flex-col overflow-hidden rounded-card border bg-surface-raised ${inCart > 0 ? "border-primary" : "border-border"}`}>
+                        <button
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => addProduct(p)}
+                          aria-label={`Ajouter ${p.name}`}
+                          className="flex flex-1 flex-col items-stretch gap-1 p-2 text-left transition-transform active:scale-[0.97] disabled:opacity-50"
+                        >
+                          {p.hasImage ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img src={`/api/products/${p.id}/image`} alt="" className="h-16 w-full rounded-control object-cover" />
+                          ) : (
+                            <span className="flex h-16 w-full items-center justify-center rounded-control bg-primary-soft text-lg font-extrabold text-primary">
+                              {p.name.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="line-clamp-2 text-sm font-semibold leading-tight">{p.name}</span>
+                          <span className="text-sm font-extrabold tabular-nums text-primary">
+                            {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : `pas de prix ${currency}`}
+                          </span>
+                          {stock && <span className="truncate text-[0.7rem] text-muted-foreground">{stock}</span>}
+                        </button>
+                        {inCart > 0 && (
+                          <span className="absolute right-1.5 top-1.5 flex min-w-6 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-extrabold leading-6 text-white">{fmtQty(inCart)}</span>
+                        )}
+                        {p.variants?.length ? (
+                          <select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants((v) => ({ ...v, [p.id]: e.target.value }))} className="mx-2 mb-2 h-8 rounded-control border border-border bg-surface-raised px-1 text-xs">
+                            <option value="">{p.itemType === "variant" ? "Taille / couleur…" : "Standard"}</option>
+                            {p.variants.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                          </select>
+                        ) : null}
+                        {sellablePacks.length > 0 && (
+                          <div className="flex flex-wrap gap-1 px-2 pb-2">
+                            {sellablePacks.map((k) => (
+                              <button key={k.id} type="button" onClick={() => addProduct(p, undefined, true, k.id)} className="rounded-full border border-border px-2 py-0.5 text-[11px] font-semibold hover:bg-surface">
+                                + {k.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 <ul className="max-h-72 space-y-1 overflow-y-auto pr-1">
                   {visibleProducts.map((p) => (
@@ -949,8 +1328,12 @@ export default function SalesPage() {
 
         {/* Client + validation */}
         <div className="space-y-6">
-          <Reveal delay={0.18}>
-            <Card title="Client" subtitle="Capturez le numéro WhatsApp du client." icon={Phone}>
+          {saleMode === "simple" && !showCustomer && paymentMethod !== "credit" && !customerName ? (
+            <button type="button" onClick={() => setShowCustomer(true)} className="flex w-full items-center justify-center gap-2 rounded-card border border-dashed border-border-strong p-3 text-sm font-semibold text-muted-foreground hover:bg-surface-raised">
+              <Phone className="size-4" aria-hidden /> Ajouter un client (facultatif)
+            </button>
+          ) : <Reveal delay={0.18}>
+            <Card title="Client" subtitle={saleMode === "simple" ? "Facultatif — sauf pour une vente à crédit." : "Capturez le numéro WhatsApp du client."} icon={Phone}>
               <div className="space-y-3">
                 <Field label="Recherche client">
                   <Input
@@ -992,9 +1375,9 @@ export default function SalesPage() {
                 ) : null}
               </div>
             </Card>
-          </Reveal>
+          </Reveal>}
 
-          <Reveal delay={0.22}>
+          {saleMode === "expert" && <Reveal delay={0.22}>
             <Card title="Valider la vente" icon={Send}>
               <div className="space-y-3">
                 <ApiErrorText error={saveSaleMut.error instanceof Error ? saveSaleMut.error.message : ""} />
@@ -1014,13 +1397,13 @@ export default function SalesPage() {
                   </Field>
                   {canApplyManualDiscount ? (
                     <Field
-                      label={promotionId ? "Remise promotionnelle calculée" : "Remise manuelle (minor units)"}
+                      label={promotionId ? "Remise promotionnelle calculée" : `Remise manuelle (${currency})`}
                       hint={`Montant payé : ${formatAmount(paidMinor)} (total ${formatAmount(totalMinor)})`}
                     >
                       <Input
-                        type="number"
-                        min={0}
-                        value={promotionId ? String(discountMinor) : discountInput}
+                        type="text"
+                        inputMode="decimal"
+                        value={promotionId ? toInput(discountMinor) : discountInput}
                         onChange={(e) => setDiscountInput(e.target.value)}
                         disabled={Boolean(promotionId)}
                         placeholder="0"
@@ -1032,57 +1415,19 @@ export default function SalesPage() {
                     <p className="text-sm text-muted-foreground">Les remises manuelles et prix négociés sont réservés au propriétaire.</p>
                   )}
                 </>}
+                {cashBlock}
                 <Button
                   className="w-full"
                   loading={saveSaleMut.isPending}
-                  disabled={!canUseProtectedOperations || cart.length === 0 || !branchId || (paymentMethod === "credit" && (!canSellOnCredit || (!customerId && !customerName.trim())))}
+                  disabled={checkoutDisabled}
                   onClick={() => saveSaleMut.mutate()}
                 >
                   <Check className="size-4" /> Enregistrer la vente
                 </Button>
-                {lastInvoice && (
-                  <div className="space-y-2 rounded-control bg-success-soft p-3">
-                    <p className="flex items-center gap-1.5 text-sm font-bold text-success">
-                      <FileText className="size-4" /> Facture PDF générée
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        className="flex-1"
-                        loading={sendingInvoice}
-                        onClick={async () => {
-                          setSendingInvoice(true);
-                          try {
-                            await shareInvoicePdf(
-                              lastInvoice.pdf,
-                              lastInvoice.data.customerPhone,
-                              `Facture VANNY — ${lastInvoice.data.customerName} — total ${lastInvoice.data.totalMinor} ${lastInvoice.data.currency}`,
-                            );
-                          } finally {
-                            setSendingInvoice(false);
-                          }
-                        }}
-                      >
-                        <MessageSquare className="size-4" /> Envoyer par WhatsApp
-                      </Button>
-                      <Button
-                        variant="outline"
-                        onClick={() => {
-                          const url = URL.createObjectURL(lastInvoice.pdf);
-                          const a = document.createElement("a");
-                          a.href = url;
-                          a.download = "facture.pdf";
-                          a.click();
-                          setTimeout(() => URL.revokeObjectURL(url), 1000);
-                        }}
-                      >
-                        <FileText className="size-4" /> Télécharger
-                      </Button>
-                    </div>
-                  </div>
-                )}
+                {invoiceBlock}
               </div>
             </Card>
-          </Reveal>
+          </Reveal>}
 
           {branchId && (
             <Reveal delay={0.26}>
@@ -1111,28 +1456,32 @@ export default function SalesPage() {
                           <p className="text-xs text-muted-foreground">{new Date(s.createdAt).toLocaleString("fr-FR")}</p>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
-                          {s.status === "completed" && (
+                          {s.status === "completed" && (canCancelSale || canRefundSale) && (
                             <>
-                              <Button
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                title="Annuler la vente"
-                                aria-label="Annuler la vente"
-                                onClick={() => saleActionMut.mutate({ id: s.id, action: "cancel" })}
-                                disabled={saleActionMut.isPending}
-                              >
-                                <Undo2 className="size-4" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                className="h-8 w-8 p-0"
-                                title="Rembourser la vente"
-                                aria-label="Rembourser la vente"
-                                onClick={() => saleActionMut.mutate({ id: s.id, action: "refund" })}
-                                disabled={saleActionMut.isPending}
-                              >
-                                <RotateCcw className="size-4" />
-                              </Button>
+                              {canCancelSale && (
+                                <Button
+                                  variant="ghost"
+                                  className="h-8 w-8 p-0"
+                                  title="Annuler la vente"
+                                  aria-label="Annuler la vente"
+                                  onClick={() => askSaleAction(s, "cancel")}
+                                  disabled={saleActionMut.isPending}
+                                >
+                                  <Undo2 className="size-4" />
+                                </Button>
+                              )}
+                              {canRefundSale && (
+                                <Button
+                                  variant="ghost"
+                                  className="h-8 w-8 p-0"
+                                  title="Rembourser la vente"
+                                  aria-label="Rembourser la vente"
+                                  onClick={() => askSaleAction(s, "refund")}
+                                  disabled={saleActionMut.isPending}
+                                >
+                                  <RotateCcw className="size-4" />
+                                </Button>
+                              )}
                             </>
                           )}
                           <span className="text-sm font-bold tabular-nums">{formatMinor(Number(s.totalMinor) - Number(s.discountMinor), s.currency as Currency)}</span>
@@ -1147,6 +1496,62 @@ export default function SalesPage() {
           )}
         </div>
       </div>
+
+      {/* S4 — simple mode: sticky "Encaisser" bar, always under the thumb */}
+      {saleMode === "simple" && cart.length > 0 && !checkoutOpen && (
+        <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 p-3 shadow-float backdrop-blur">
+          <div className="mx-auto flex max-w-3xl items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-muted-foreground">{cartCount} article(s)</p>
+              <p className="truncate text-lg font-extrabold tabular-nums">{formatAmount(paidMinor)} {currency}</p>
+            </div>
+            <Button className="min-h-12 px-6 text-base" disabled={!canUseProtectedOperations || !branchId} onClick={() => { setError(""); setCheckoutOpen(true); }} data-testid="encaisser">
+              <CircleDollarSign className="size-5" /> Encaisser
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Checkout sheet: payment method → (cash: change) → validate */}
+      {checkoutOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center" role="dialog" aria-modal="true" aria-label="Encaisser la vente" onClick={(e) => { if (e.target === e.currentTarget && !saveSaleMut.isPending) setCheckoutOpen(false); }}>
+          <div className="max-h-[92dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-t-card bg-background p-4 shadow-float sm:rounded-card">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs text-muted-foreground">À encaisser · {cartCount} article(s)</p>
+                <p className="text-2xl font-extrabold tabular-nums">{formatAmount(paidMinor)} {currency}</p>
+              </div>
+              <Button variant="ghost" className="min-h-9 px-2" onClick={() => setCheckoutOpen(false)} disabled={saveSaleMut.isPending}>Fermer</Button>
+            </div>
+            <div className="grid grid-cols-2 gap-2" role="group" aria-label="Moyen de paiement">
+              {PAYMENT_METHODS.filter((m) => m.value !== "credit" || canSellOnCredit).map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  aria-pressed={paymentMethod === m.value}
+                  onClick={() => { setPaymentMethod(m.value); if (m.value === "credit") setShowCustomer(true); }}
+                  className={`min-h-12 rounded-control border px-3 text-sm font-bold transition-colors ${paymentMethod === m.value ? "border-primary bg-primary-soft text-primary" : "border-border bg-surface-raised"}`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {cashBlock}
+            {paymentMethod === "credit" && (
+              <div className="space-y-2 rounded-control bg-warning-soft p-3">
+                <p className="text-xs font-semibold">Vente à crédit : le client est obligatoire.</p>
+                <Input value={customerName} onChange={(e) => { setCustomerName(e.target.value); setCustomerId(null); }} placeholder="Nom du client" aria-label="Nom du client (crédit)" />
+                <Input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="Numéro WhatsApp (facultatif)" aria-label="Numéro du client (crédit)" />
+              </div>
+            )}
+            <ApiErrorText error={saveSaleMut.error instanceof Error ? saveSaleMut.error.message : ""} />
+            <Button className="min-h-12 w-full text-base" loading={saveSaleMut.isPending} disabled={checkoutDisabled || (paymentMethod === "cash" && receivedMinor !== null && changeMinor < 0)} onClick={() => saveSaleMut.mutate()} data-testid="valider-vente">
+              <Check className="size-5" /> Valider — {formatAmount(paidMinor)} {currency}
+            </Button>
+            {!online && <p className="text-center text-xs text-muted-foreground">Hors-ligne : la vente sera envoyée automatiquement au retour du réseau.</p>}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -575,5 +575,30 @@ export async function acceptInvitation(headers: Headers, raw: unknown) {
       }
     }
   }
-  return auth.api.acceptInvitation({ body: { invitationId: body.invitationId }, headers });
+  const accepted = await auth.api.acceptInvitation({ body: { invitationId: body.invitationId }, headers });
+  // 0023 — tell the Owner/Admins that the employee joined (never fails the accept).
+  try {
+    const [inv] = await getAuthDb()
+      .select({ organizationId: invitations.organizationId, role: invitations.role })
+      .from(invitations)
+      .where(eq(invitations.id, body.invitationId))
+      .limit(1);
+    if (inv?.organizationId) {
+      const { notifySafe } = await import("./notifications");
+      await withTenantDb(inv.organizationId, (db) =>
+        notifySafe(db, {
+          orgId: inv.organizationId,
+          type: "team.joined",
+          title: `${session.user.name || "Un employé"} a rejoint l’équipe`,
+          body: `Rôle : ${inv.role ?? "membre"}. Vous pouvez régler ses accès dans Équipe.`,
+          link: "/admin?section=team",
+          permission: "members.invite",
+          excludeUserId: session.user.id,
+        }),
+      );
+    }
+  } catch (e) {
+    console.error("[notify] team.joined skipped:", e instanceof Error ? e.message : e);
+  }
+  return accepted;
 }

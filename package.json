@@ -41,6 +41,7 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "serwist": "9.5.15",
+    "web-push": "3.6.7",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -49,6 +50,7 @@
     "@types/pg": "^8.23.1",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",
+    "@types/web-push": "3.6.4",
     "drizzle-kit": "0.31.11",
     "embedded-postgres": "19.0.0-beta.20",
     "eslint": "9.39.1",

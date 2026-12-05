@@ -36,6 +36,9 @@ import { ApprovalBlockedNotice } from "@/components/approval-blocked-notice";
 import { OrgAccessBanner, OrgSuspendedScreen, type ClientAccess } from "@/components/org-access-notice";
 import { signOut } from "@/lib/auth-client";
 import { formatMinor, type Currency } from "@/lib/money";
+import { MemberBlockedScreen, TeamBar } from "@/components/team-bar";
+import { NotificationPrefsPanel } from "@/components/team-panel";
+import { CashPanel } from "@/components/cash-panel";
 
 /**
  * ADR — TABLEAU DE BORD VENDEUR.
@@ -59,6 +62,8 @@ interface Me {
   role?: string | null;
   permissions?: string[];
   access?: ClientAccess | null;
+  memberStatus?: "active" | "suspended" | "removed";
+  notificationMutes?: string[];
 }
 interface SaleRow {
   id: string;
@@ -215,6 +220,10 @@ export default function VendeurPage() {
     );
   }
 
+  if (me.data.memberStatus && me.data.memberStatus !== "active") {
+    return <MemberBlockedScreen status={me.data.memberStatus} onSignOut={() => void signOut().then(() => router.replace("/auth"))} />;
+  }
+
   const org = me.data.organization;
   const userName = me.data.user?.name ?? "Vendeur";
   const brandName = org.brandName ?? org.name;
@@ -247,18 +256,25 @@ export default function VendeurPage() {
                     ? "Clients"
                     : section === "performance"
                       ? "Performance individuelle"
+                      : section === "caisse"
+                      ? "Ma caisse"
+                      : section === "notifications"
+                      ? "Mes notifications"
                       : (me.data.permissions ?? []).includes("products.view")
                       ? "Catalogue"
                       : "Tableau de bord vendeur"}
             </h1>
           </div>
-          <Button
-            variant="primary"
-            className="h-9 px-4 text-xs"
-            onClick={() => router.push("/sales")}
-          >
-            <Store className="size-4" /> Point de vente
-          </Button>
+          <div className="flex items-center gap-2">
+            <TeamBar compact />
+            <Button
+              variant="primary"
+              className="h-9 px-4 text-xs"
+              onClick={() => router.push("/sales")}
+            >
+              <Store className="size-4" /> <span className="hidden sm:inline">Point de vente</span><span className="sm:hidden">Vendre</span>
+            </Button>
+          </div>
         </header>
         <VendeurMobileNav section={section} onNavigate={setSection} permissions={me.data.permissions ?? []} />
         <main className="mx-auto w-full max-w-4xl flex-1 space-y-5 p-4 sm:p-6">
@@ -476,6 +492,10 @@ export default function VendeurPage() {
           )}
 
           {/* ============ SECTION : STOCK EN LECTURE SEULE ============ */}
+          {/* 0023 — R2: the cashier opens / closes his cash drawer from his own space. */}
+          {section === "caisse" && (me.data.permissions ?? []).some((p) => p === "cash.open" || p === "cash.view") && <CashPanel />}
+          {section === "notifications" && <NotificationPrefsPanel mutes={me.data.notificationMutes ?? []} />}
+
           {section === "stock" && (me.data.permissions ?? []).includes("inventory.view") && (
             <div className="space-y-3">
               <div>
