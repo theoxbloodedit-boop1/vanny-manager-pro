@@ -97,6 +97,10 @@ export default function ConfidentialitePage() {
           <li>Tant que votre compte est actif.</li>
           <li>Après l’arrêt du service et sur demande : suppression dans les 30 jours, sauf obligation légale.</li>
           <li>Journaux de sécurité : 12 mois au maximum.</li>
+          <li>
+            Copies de sécurité (sauvegardes) : faites chaque nuit, chiffrées, gardées 90 jours au
+            maximum, puis effacées automatiquement. Elles servent seulement à réparer une panne.
+          </li>
         </ul>
       </Section>
 

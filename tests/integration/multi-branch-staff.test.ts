@@ -27,6 +27,8 @@ import {
 } from "../../src/server/inventory";
 import { cancelSale, createSale, listSales } from "../../src/server/sales";
 import { reportsOverview } from "../../src/server/reports";
+import { exportReportWorkbook } from "../../src/server/data-export";
+import { inflateRawSync } from "node:zlib";
 import {
   assignmentHistory,
   commandCenter,
@@ -466,5 +468,78 @@ describe("Extras — sécurité et non-régression", () => {
     expect(mv.length).toBeGreaterThan(0);
     expect(mv.every((m) => allowed.has(m.branchId))).toBe(true);
     await expect(listMovements(patrick.headers, new URLSearchParams(`branchId=${br.boutique}`))).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+/** Read every part of an .xlsx (zip) as text — no Excel library needed. */
+function xlsxParts(buf: Buffer): Map<string, string> {
+  const out = new Map<string, string>();
+  let p = 0;
+  while (buf.readUInt32LE(p) === 0x04034b50) {
+    const method = buf.readUInt16LE(p + 8);
+    const csize = buf.readUInt32LE(p + 18);
+    const nameLen = buf.readUInt16LE(p + 26);
+    const start = p + 30 + nameLen + buf.readUInt16LE(p + 28);
+    const raw = buf.subarray(start, start + csize);
+    out.set(buf.subarray(p + 30, p + 30 + nameLen).toString(), (method === 8 ? inflateRawSync(raw) : raw).toString("utf8"));
+    p = start + csize;
+  }
+  return out;
+}
+const sheetNames = (parts: Map<string, string>) =>
+  [...(parts.get("xl/workbook.xml") ?? "").matchAll(/<sheet name="([^"]+)"/g)].map((m) => m[1]);
+const allText = (parts: Map<string, string>) => [...parts.values()].join("\n");
+
+describe("B3 — export Excel des données (même périmètre que Rapports)", () => {
+  it("l'Owner télécharge tout : ventes, dépenses, stock, produits, clients", async () => {
+    const f = await exportReportWorkbook(owner.headers, new URLSearchParams("period=all"));
+    expect(f.fileName).toMatch(/^VANNY-groupe-vanny-all-\d{4}-\d{2}-\d{2}\.xlsx$/);
+    expect(f.body.subarray(0, 2).toString()).toBe("PK");
+    const parts = xlsxParts(f.body);
+    expect(sheetNames(parts)).toEqual(["Résumé", "Tickets", "Lignes de vente", "Stock", "Dépenses", "Produits", "Clients"]);
+    const txt = allText(parts);
+    for (const s of ["Toutes les succursales", "Eau 50cl", "Loyer siège", "Glace du bar", "Pharmacie Santé", "Bar Le Palmier"]) {
+      expect(txt, s).toContain(s);
+    }
+    // Nothing from the other company, and never a formula.
+    expect(txt).not.toContain("Autre Centre");
+    expect(txt).not.toMatch(/<f[ >]/);
+    expect(txt).toContain(">pièce<"); // legacy unit code shown in French
+    expect(txt).not.toContain(">piece<");
+    // A cancelled ticket: "Annulée", and nothing in the "Payé" columns (J, M).
+    const tickets = parts.get("xl/worksheets/sheet2.xml")!;
+    const cancelledRow = [...tickets.matchAll(/<row r="(\d+)">(.*?)<\/row>/g)].find((m) => (m[2] ?? "").includes(">Annulée<"));
+    expect(cancelledRow).toBeDefined();
+    expect(cancelledRow![2]).not.toMatch(/<c r="[JM]\d+"/);
+  });
+
+  it("Patrick (Gérant au bar, Caissier à la pharmacie) : seulement le bar, sans produits/clients", async () => {
+    const f = await exportReportWorkbook(patrick.headers, new URLSearchParams("period=all"));
+    const parts = xlsxParts(f.body);
+    const names = sheetNames(parts);
+    expect(names).not.toContain("Produits");
+    expect(names).not.toContain("Clients");
+    const txt = allText(parts);
+    expect(txt).toContain("Glace du bar");
+    expect(txt).not.toContain("Loyer siège"); // dépense société
+    expect(txt).not.toContain("Pharmacie Santé"); // même pas dans la feuille Stock
+    expect(txt).not.toContain("Boutique Likasi");
+    // branch_id falsifié → 403, comme Rapports.
+    await expect(exportReportWorkbook(patrick.headers, new URLSearchParams(`branchId=${br.pharma}`))).rejects.toMatchObject({ status: 403 });
+    await expect(exportReportWorkbook(patrick.headers, new URLSearchParams(`branchId=${br.boutique}`))).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("une autre entreprise : rien de Groupe Vanny, même en visant une succursale de Groupe Vanny", async () => {
+    const f = await exportReportWorkbook(bob.headers, new URLSearchParams("period=all"));
+    const txt = allText(xlsxParts(f.body));
+    expect(f.fileName).toMatch(/^VANNY-autre-societe-all-/);
+    expect(txt).toContain("Autre Société");
+    for (const s of ["Groupe Vanny", "Eau 50cl", "Loyer siège", "Glace du bar", "Bar Le Palmier", "Olivia"]) expect(txt, s).not.toContain(s);
+    await expect(exportReportWorkbook(bob.headers, new URLSearchParams(`branchId=${br.bar}`))).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("une période inconnue retombe sur « Ce mois » (pas d'erreur, pas d'injection)", async () => {
+    const f = await exportReportWorkbook(owner.headers, new URLSearchParams("period=%27%3Bdrop"));
+    expect(f.fileName).toContain("-month-");
   });
 });

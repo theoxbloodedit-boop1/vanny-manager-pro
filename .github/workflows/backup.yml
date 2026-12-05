@@ -1,0 +1,133 @@
+name: Sauvegarde base de données (chaque nuit)
+
+# B3 (launch audit) — nightly, ENCRYPTED, RESTORE-TESTED backup of the Neon
+# production database. Runbook: docs/runbooks/sauvegarde-restauration.md
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   BACKUP_DATABASE_URL  Neon DIRECT (non-pooled) URL of the OWNER role
+#                        (e.g. neondb_owner — member of neon_superuser, so it
+#                        can read every row despite FORCE RLS). Read-only use.
+#   BACKUP_PASSPHRASE    long random passphrase (≥ 32 chars). Keep a copy
+#                        OUTSIDE GitHub (password manager / paper in a safe):
+#                        without it the backups cannot be opened.
+# Optional repository variable:
+#   BACKUP_RETENTION_DAYS  how long GitHub keeps each backup (default 14, max 90).
+
+on:
+  schedule:
+    # 23:15 UTC = 01:15 in Lubumbashi / Kolwezi (UTC+2) — quiet hours.
+    - cron: "15 23 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: pg_dump chiffré + test de restauration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DB_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+      PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+    steps:
+      - name: Vérifier la configuration
+        run: |
+          if [ -z "$DB_URL" ] || [ -z "$PASSPHRASE" ]; then
+            echo "::error::Secrets manquants : BACKUP_DATABASE_URL et BACKUP_PASSPHRASE (voir docs/runbooks/sauvegarde-restauration.md)."
+            exit 1
+          fi
+          if [ "${#PASSPHRASE}" -lt 32 ]; then
+            echo "::error::BACKUP_PASSPHRASE doit faire au moins 32 caractères."
+            exit 1
+          fi
+          case "$DB_URL" in
+            *-pooler.*) echo "::error::Utilisez l'URL DIRECTE de Neon (sans '-pooler') pour pg_dump."; exit 1 ;;
+          esac
+
+      - name: Version du serveur
+        id: ver
+        run: |
+          NUM=$(docker run --rm -e PGCONNECT_TIMEOUT=30 postgres:17 psql "$DB_URL" -tAc "show server_version_num" | tr -d '[:space:]')
+          MAJOR=$((NUM / 10000))
+          echo "Serveur PostgreSQL $MAJOR ($NUM)"
+          echo "major=$MAJOR" >> "$GITHUB_OUTPUT"
+
+      - name: Sauvegarde (pg_dump, format custom)
+        env:
+          PG_MAJOR: ${{ steps.ver.outputs.major }}
+        run: |
+          set -euo pipefail
+          STAMP=$(date -u +%Y-%m-%dT%H%MZ)
+          echo "STAMP=$STAMP" >> "$GITHUB_ENV"
+          mkdir -p out
+          docker run --rm -v "$PWD/out:/out" postgres:"$PG_MAJOR" \
+            pg_dump "$DB_URL" --format=custom --compress=9 --no-comments \
+            --file=/out/vanny.dump
+          ls -lh out/vanny.dump
+
+      - name: Test de restauration (base jetable)
+        env:
+          PG_MAJOR: ${{ steps.ver.outputs.major }}
+        run: |
+          set -euo pipefail
+          docker run -d --name restore -e POSTGRES_PASSWORD=restore -v "$PWD/out:/out" postgres:"$PG_MAJOR"
+          for i in $(seq 1 30); do docker exec restore pg_isready -U postgres >/dev/null 2>&1 && break; sleep 1; done
+          docker exec restore createdb -U postgres vanny
+          # --no-owner/--no-privileges: production roles do not exist here;
+          # policies are "TO public", so RLS definitions restore unchanged.
+          docker exec restore pg_restore -U postgres -d vanny --no-owner --no-privileges /out/vanny.dump 2> out/restore.log || true
+          if grep -E "ERROR" out/restore.log | grep -vE "schema \"public\" already exists|extension .* already exists|must be owner of"; then
+            echo "::error::La restauration a produit des erreurs (voir ci-dessus)."
+            exit 1
+          fi
+          COUNTS_SQL="select 'organisations', count(*) from organizations union all select 'utilisateurs', count(*) from \"user\" union all select 'ventes', count(*) from sales union all select 'mouvements de stock', count(*) from stock_movements union all select 'clients', count(*) from customers"
+          docker run --rm postgres:"$PG_MAJOR" psql "$DB_URL" -tA -F' : ' -c "$COUNTS_SQL" | sort > out/source.txt
+          docker exec restore psql -U postgres -d vanny -tA -F' : ' -c "$COUNTS_SQL" | sort > out/restored.txt
+          echo "Production :"; cat out/source.txt
+          echo "Restaurée  :"; cat out/restored.txt
+          # Sales can arrive while the job runs, so only the slow-moving tables
+          # (organisations, users) must match exactly.
+          grep -E "^(organisations|utilisateurs) " out/source.txt > out/a.txt
+          grep -E "^(organisations|utilisateurs) " out/restored.txt > out/b.txt
+          diff out/a.txt out/b.txt || { echo "::error::Les comptes restaurés ne correspondent pas à la production."; exit 1; }
+          docker rm -f restore >/dev/null
+
+      - name: Chiffrement (AES-256)
+        run: |
+          set -euo pipefail
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+            --symmetric --cipher-algo AES256 --compress-algo none \
+            --output "out/vanny-$STAMP.dump.gpg" out/vanny.dump
+          sha256sum "out/vanny-$STAMP.dump.gpg" | tee "out/vanny-$STAMP.sha256"
+          # Never upload anything unencrypted.
+          shred -u out/vanny.dump || rm -f out/vanny.dump
+
+      - name: Conserver la sauvegarde
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanny-db-${{ env.STAMP }}
+          path: |
+            out/vanny-*.dump.gpg
+            out/vanny-*.sha256
+          retention-days: ${{ vars.BACKUP_RETENTION_DAYS || 14 }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Résumé
+        if: always()
+        run: |
+          {
+            echo "## Sauvegarde VANNY — ${STAMP:-échec}"
+            if [ -f out/restored.txt ]; then
+              echo ""
+              echo "| Table | Production | Restaurée |"
+              echo "|---|---|---|"
+              paste -d'#' out/source.txt out/restored.txt | awk -F'#' '{split($1,a," : "); split($2,b," : "); print "| "a[1]" | "a[2]" | "b[2]" |"}'
+            fi
+            ls out/*.gpg >/dev/null 2>&1 && echo "" && echo "Fichier chiffré : $(ls -lh out/*.gpg | awk '{print $5}')"
+          } >> "$GITHUB_STEP_SUMMARY"
