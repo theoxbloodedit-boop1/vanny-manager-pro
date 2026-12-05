@@ -59,10 +59,14 @@ const ICONS: Record<string, LucideIcon> = {
   "team.joined": UserPlus,
   "team.changed": ShieldAlert,
   "chat.message": MessageCircle,
+  "credit.overdue": Banknote,
+  "vault.due": AlertTriangle,
 };
 const TONE: Record<string, string> = {
   "sale.cancelled": "bg-warning-soft text-warning",
   "stock.low": "bg-warning-soft text-warning",
+  "credit.overdue": "bg-warning-soft text-warning",
+  "vault.due": "bg-warning-soft text-warning",
   "batch.expiring": "bg-warning-soft text-warning",
   "cash.variance": "bg-warning-soft text-warning",
   "sync.failed": "bg-accent-soft text-accent",

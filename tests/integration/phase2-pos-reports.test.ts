@@ -9,7 +9,12 @@ import { createBranch, grantBranchAccess, inviteMember, acceptInvitation } from 
 import { createProduct, updateProduct, listProducts } from "../../src/server/catalog";
 import { recordMovement } from "../../src/server/inventory";
 import { createSale, cancelSale, listSales, salesTodayStats } from "../../src/server/sales";
-import { settleReceivable, listReceivablePayments } from "../../src/server/receivables";
+import {
+  settleReceivable, listReceivablePayments, listOpenReceivables, recordReceivableReminder,
+  setReceivableDueDate, setCreditTerm, getCreditTerm,
+} from "../../src/server/receivables";
+import { addDaysIso, creditStatus } from "../../src/lib/receivables";
+import { listNotifications } from "../../src/server/notifications";
 import { reportsOverview } from "../../src/server/reports";
 import { updateOrganizationTimezone } from "../../src/server/organization-settings";
 import { uuidv7 } from "../../src/lib/uuid";
@@ -286,6 +291,40 @@ describe("Scénario 2 — vente rapide (remise + paiement + variante), sans équ
       .rejects.toThrow(/receivable overpayment/);
     await expect(admin.query(`UPDATE receivable_payments SET amount_minor=1 WHERE id=$1`, [first.paymentId]))
       .rejects.toThrow(/append-only/);
+
+    // 0028 — RELANCES : échéance par défaut, relances journalisées, promesse, report.
+    let open = (await listOpenReceivables(alice.headers, brA)).find((r) => r.saleId === creditSale.saleId)!;
+    expect(open.dueMinor).toBe(800);
+    expect(open.dueOnExplicit).toBe(false);
+    expect(open.dueOn).toBe(addDaysIso(open.saleDate, 30));
+    expect(open.reminderCount).toBe(0);
+    await recordReceivableReminder(alice.headers, creditSale.saleId, { channel: "whatsapp" });
+    const promise = addDaysIso(open.today, 3);
+    await recordReceivableReminder(alice.headers, creditSale.saleId, { channel: "call", note: "Paiera vendredi", promisedOn: promise });
+    await expect(recordReceivableReminder(alice.headers, creditSale.saleId, { channel: "pigeon" })).rejects.toThrow();
+    await setReceivableDueDate(alice.headers, creditSale.saleId, { dueOn: addDaysIso(open.today, -5) });
+    open = (await listOpenReceivables(alice.headers, brA)).find((r) => r.saleId === creditSale.saleId)!;
+    expect(open).toMatchObject({ reminderCount: 2, lastReminderChannel: "call", promisedOn: promise, dueOnExplicit: true });
+    expect(open.dueOn).toBe(addDaysIso(open.today, -5));
+    expect(creditStatus(open.dueOn, open.today, open.promisedOn).status).toBe("promised");
+    expect(creditStatus(open.dueOn, open.today, null)).toEqual({ status: "late", days: 5 });
+    await setCreditTerm(alice.headers, { days: 10 });
+    expect(await getCreditTerm(alice.headers)).toEqual({ days: 10 });
+    await expect(admin.query(`UPDATE receivable_reminders SET channel='sms' WHERE sale_id=$1`, [creditSale.saleId]))
+      .rejects.toThrow(/append-only/);
+    // Daily bell alert: one overdue credit (the promised one is excluded).
+    const lateSale = await createSale(alice.headers, {
+      branchId: brA, currency: "USD", paymentMethod: "credit", customerName: "Client retard",
+      items: [{ productId: pId, name: "T-shirt", qty: 1, unitPriceMinor: 2000 }],
+    });
+    await setReceivableDueDate(alice.headers, lateSale.saleId, { dueOn: addDaysIso(open.today, -2) });
+    const bell = await listNotifications(alice.headers, new URLSearchParams());
+    const alert = bell.items.find((n: { type: string }) => n.type === "credit.overdue") as { title: string; body: string } | undefined;
+    expect(alert?.title).toBe("1 crédit(s) client en retard");
+    expect(alert?.body).toContain("20 USD");
+    // A cash sale is not a credit: no follow-up possible.
+    await expect(recordReceivableReminder(alice.headers, negotiatedSale.saleId, { channel: "call" }))
+      .rejects.toMatchObject({ status: 404 });
   });
 });
 

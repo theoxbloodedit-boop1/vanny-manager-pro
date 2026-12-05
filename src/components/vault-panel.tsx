@@ -56,6 +56,7 @@ interface VaultData {
     dueAt: string | null;
     paidMinor: number;
     status: string;
+    repeatMonthly?: boolean;
     note: string | null;
   }>;
   entries: Array<{
@@ -103,12 +104,12 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
   const canDeposit = permissions.includes("vault.deposit");
   const canManage = permissions.includes("vault.manage");
 
-  async function post(path: string, body: unknown): Promise<boolean> {
+  async function post(path: string, body: unknown, method: "POST" | "PATCH" = "POST"): Promise<boolean> {
     setBusy(path);
     setError(undefined);
     try {
       const res = await fetch(path, {
-        method: "POST",
+        method,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
@@ -225,6 +226,7 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                             <p className="text-xs text-muted-foreground">
                               {KIND_LABELS[o.kind] ?? o.kind} · à payer {money(remaining, o.currency)}
                               {o.dueAt ? ` · échéance ${new Date(o.dueAt).toLocaleDateString("fr-FR")}` : ""}
+                              {o.repeatMonthly ? " · chaque mois" : ""}
                             </p>
                           </div>
                           {o.status === "paid" ? (
@@ -292,20 +294,26 @@ export function VaultPanel({ permissions }: { permissions: string[] }) {
                             variant="outline"
                             loading={!!busy}
                             disabled={!!busy}
-                            onClick={() => post("/api/vault/obligations/" + o.id, {})}
+                            onClick={() => {
+                              if (!window.confirm(`Marquer « ${o.title} » comme payée en dehors du coffre ? Le solde du coffre ne change pas.`)) return;
+                              void post("/api/vault/obligations/" + o.id, {}, "PATCH");
+                            }}
                           >
                             <CheckCircle2 className="size-3.5" />
                             Marquer payée (hors coffre)
                           </Button>
                         )}
-                        {canManage && (
+                        {canManage && o.paidMinor === 0 && (
                           <Button
                             type="button"
                             className="min-h-10 mt-2 px-2 text-xs text-danger"
                             variant="ghost"
                             loading={!!busy}
                             disabled={!!busy}
-                            onClick={() => del("/api/vault/obligations/" + o.id)}
+                            onClick={() => {
+                              if (!window.confirm(`Supprimer « ${o.title} » ?`)) return;
+                              void del("/api/vault/obligations/" + o.id);
+                            }}
                           >
                             <Trash2 className="size-3.5" />
                             Supprimer
@@ -546,6 +554,7 @@ function ObligationForm({
     currency: "USD" | "CDF";
     dueAt: string | null;
     note: string | null;
+    repeatMonthly: boolean;
   }) => Promise<boolean>;
   disabled: boolean;
 }) {
@@ -554,6 +563,7 @@ function ObligationForm({
   const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState<"USD" | "CDF">("USD");
   const [dueAt, setDueAt] = useState("");
+  const [repeatMonthly, setRepeatMonthly] = useState(false);
 
   async function submit() {
     const value = Math.round(Number(amount) * 100);
@@ -563,13 +573,15 @@ function ObligationForm({
       kind,
       amountMinor: value,
       currency,
-      dueAt: dueAt ? new Date(dueAt).toISOString() : null,
+      dueAt: dueAt ? new Date(`${dueAt}T12:00:00`).toISOString() : null,
       note: null,
+      repeatMonthly,
     });
     if (succeeded) {
       setTitle("");
       setAmount("");
       setDueAt("");
+      setRepeatMonthly(false);
     }
   }
 
@@ -599,8 +611,12 @@ function ObligationForm({
           onChange={(e) => setAmount(e.target.value)}
           placeholder="Montant"
         />
-        <Input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
+        <Input type="date" value={dueAt} onChange={(e) => setDueAt(e.target.value)} aria-label="Date d’échéance" />
       </div>
+      <label className="flex min-h-10 items-center gap-2 text-sm">
+        <input type="checkbox" className="size-4" checked={repeatMonthly} onChange={(e) => setRepeatMonthly(e.target.checked)} />
+        Revient chaque mois (loyer, salaire…)
+      </label>
       <Button type="button" className="min-h-10 px-2 text-xs" loading={disabled} onClick={submit}>
         <Plus className="size-3.5" />
         Ajouter l’obligation

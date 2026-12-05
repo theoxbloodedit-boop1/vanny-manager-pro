@@ -190,6 +190,13 @@
       "when": 1795983214000,
       "tag": "0027_plan_duo",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796083214000,
+      "tag": "0028_credit_reminders",
+      "breakpoints": true
     }
   ]
 }

@@ -8,7 +8,9 @@ import { getMe } from "../../src/server/me";
 import { runOnboarding } from "../../src/server/onboarding";
 import {
   createObligation,
+  deleteObligation,
   depositToVault,
+  settleObligation,
   getVault,
   payObligation,
   updateVaultGoals,
@@ -192,6 +194,37 @@ describe("coffre-fort (ADR-0022)", () => {
     await expect(payObligation(owner.headers, {
       obligationId: obligation.id!, amountMinor: 1_001,
     })).rejects.toThrow(/dépasse/i);
+  });
+
+  it("0028 — a monthly obligation is prepared for next month once fully paid", async () => {
+    await depositToVault(owner.headers, { amountMinor: 5000, currency: "USD", note: "loyer" });
+    const ob = await createObligation(owner.headers, {
+      title: "Loyer boutique", kind: "rent", amountMinor: 3000, currency: "USD",
+      dueAt: "2027-01-31T12:00:00.000Z", note: null, repeatMonthly: true,
+    });
+    const paid = await payObligation(owner.headers, { obligationId: ob.id!, amountMinor: 3000 });
+    expect(paid.status).toBe("paid");
+    expect(paid.nextId).toBeTruthy();
+    const vault = await getVault(owner.headers);
+    const next = vault.obligations.find((o) => o.id === paid.nextId)!;
+    expect(next).toMatchObject({ title: "Loyer boutique", amountMinor: 3000, paidMinor: 0, status: "open", repeatMonthly: true });
+    expect(new Date(next.dueAt!).toISOString().slice(0, 10)).toBe("2027-02-28"); // end of month clamped
+    // Open obligations come first, the nearest due date on top.
+    expect(vault.obligations.findIndex((o) => o.status === "paid")).toBeGreaterThan(vault.obligations.findIndex((o) => o.id === next.id));
+  });
+
+  it("0028 — « payée hors coffre » works once, and an obligation with payments cannot be deleted", async () => {
+    const ob = await createObligation(owner.headers, {
+      title: "Facture eau", kind: "invoice", amountMinor: 500, currency: "USD", dueAt: null, note: null,
+    });
+    await payObligation(owner.headers, { obligationId: ob.id!, amountMinor: 100 });
+    await expect(deleteObligation(owner.headers, ob.id!)).rejects.toMatchObject({ status: 409, code: "OBLIGATION_HAS_PAYMENTS" });
+    await settleObligation(owner.headers, ob.id!);
+    await expect(settleObligation(owner.headers, ob.id!)).rejects.toMatchObject({ status: 404 });
+    const empty = await createObligation(owner.headers, {
+      title: "Erreur de saisie", kind: "expense", amountMinor: 100, currency: "USD", dueAt: null, note: null,
+    });
+    await expect(deleteObligation(owner.headers, empty.id!)).resolves.toMatchObject({ id: empty.id });
   });
 
   it("a cashier is denied vault operations (permissions, not role checks)", async () => {

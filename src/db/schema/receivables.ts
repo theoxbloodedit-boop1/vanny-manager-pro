@@ -1,4 +1,4 @@
-import { pgTable, uuid, text, bigint, timestamp, index, unique, check, foreignKey } from "drizzle-orm/pg-core";
+import { pgTable, uuid, text, bigint, timestamp, date, index, unique, check, foreignKey } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { currencyEnum } from "./enums";
 import { organizations } from "./org";
@@ -30,5 +30,24 @@ export const receivablePayments = pgTable("receivable_payments", {
   foreignKey({ columns: [t.cashSessionId, t.orgId], foreignColumns: [cashSessions.id, cashSessions.orgId], name: "receivable_payments_cash_session_org_fk" }),
   foreignKey({ columns: [t.customerId, t.orgId], foreignColumns: [customers.id, customers.orgId], name: "receivable_payments_customer_org_fk" }),
   foreignKey({ columns: [t.saleId, t.orgId], foreignColumns: [sales.id, sales.orgId], name: "receivable_payments_sale_org_fk" }),
+  tenantIsolationPolicy(t.orgId),
+]).enableRLS();
+
+/** 0028 — append-only follow-up log (relances) for an open credit sale. */
+export const receivableReminders = pgTable("receivable_reminders", {
+  id: uuid("id").primaryKey(),
+  orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  saleId: uuid("sale_id").notNull(),
+  customerId: uuid("customer_id").notNull(),
+  channel: text("channel").notNull(),
+  note: text("note"),
+  promisedOn: date("promised_on", { mode: "string" }),
+  createdBy: text("created_by").notNull().references(() => users.id),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("receivable_reminders_sale_idx").on(t.orgId, t.saleId, t.createdAt),
+  check("receivable_reminders_channel_check", sql`${t.channel} IN ('whatsapp','call','visit','sms','other')`),
+  foreignKey({ columns: [t.customerId, t.orgId], foreignColumns: [customers.id, customers.orgId], name: "receivable_reminders_customer_org_fk" }).onDelete("cascade"),
+  foreignKey({ columns: [t.saleId, t.orgId], foreignColumns: [sales.id, sales.orgId], name: "receivable_reminders_sale_org_fk" }).onDelete("cascade"),
   tenantIsolationPolicy(t.orgId),
 ]).enableRLS();

@@ -2,6 +2,7 @@ import {
   pgTable,
   uuid,
   text,
+  boolean,
   bigint,
   timestamp,
   index,
@@ -34,6 +35,8 @@ export const vaultObligations = pgTable(
     dueAt: timestamp("due_at", { withTimezone: true }),
     paidMinor: bigint("paid_minor", { mode: "number" }).notNull().default(0),
     status: text("status").notNull().default("open"),
+    /** 0028 — recreated for next month once fully paid (rent, salaries…). */
+    repeatMonthly: boolean("repeat_monthly").notNull().default(false),
     note: text("note"),
     createdBy: text("created_by")
       .notNull()
