@@ -142,6 +142,16 @@ export async function resetPassword(input: {
 }
 
 /** Public support info (VANNY WhatsApp + whether email reset works). */
+/** Re-send the real verification email (only useful when email delivery is on). */
+export async function resendVerificationEmail(email: string): Promise<AuthResult> {
+  const { status, json } = await call("/send-verification-email", {
+    method: "POST",
+    body: JSON.stringify({ email, callbackURL: "/post-auth" }),
+  });
+  if (status >= 400) return { ok: false, error: String(json.message ?? "Envoi impossible") };
+  return { ok: true };
+}
+
 export async function fetchSupportInfo(): Promise<{ supportPhone: string; emailReset: boolean }> {
   try {
     const res = await fetch("/api/public/support", { cache: "no-store" });

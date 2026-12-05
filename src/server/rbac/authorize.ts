@@ -1,4 +1,5 @@
 import { eq, and } from "drizzle-orm";
+import { isClearedToAct } from "../signup-policy";
 import type { TenantDb } from "../../db/tenant";
 import { members, users } from "../../db/schema/auth";
 import { getAuthDb } from "../../auth/db";
@@ -104,8 +105,9 @@ async function ensureApprovalInEffect(userId: string): Promise<void> {
     .limit(1);
   const u = rows[0];
   // Missing row for a non-owner member is a data-integrity anomaly (FK on
-  // member.user_id) — fail closed.
-  if (!u || (!u.emailVerified && !u.manuallyApproved)) {
+  // member.user_id) — fail closed. Open sign-up policy: the owner's
+  // invitation is enough (signup-policy.ts).
+  if (!u || !isClearedToAct(u)) {
     throw new AuthorizationError(
       "APPROVAL_REVOKED",
       "La vérification ou l’approbation manuelle de ce compte n’est pas active. " +

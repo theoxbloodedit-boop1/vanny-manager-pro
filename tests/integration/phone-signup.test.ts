@@ -67,6 +67,7 @@ beforeAll(async () => {
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   process.env.MAIL_TRANSPORT = "capture";
+  process.env.SIGNUP_REQUIRES_APPROVAL = "true"; // strict policy under test (signup-policy.ts)
   process.env.PLATFORM_OPERATOR_EMAILS = OPERATOR_EMAIL;
   void getAuth();
 }, 180_000);

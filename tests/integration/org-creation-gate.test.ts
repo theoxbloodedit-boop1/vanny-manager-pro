@@ -5,7 +5,11 @@ import { getAuth, resetAuth } from "../../src/auth";
 import { closeAuthDb } from "../../src/auth/db";
 import { closeTenantPool } from "../../src/db/tenant";
 import { runOnboarding } from "../../src/server/onboarding";
-import { createBranch } from "../../src/server/members";
+import { acceptInvitation, createBranch, inviteMember } from "../../src/server/members";
+import { listCategories, createCategory } from "../../src/server/catalog";
+import { getMe } from "../../src/server/me";
+import { setMemberStatus } from "../../src/server/team";
+import { signupApprovalRequired } from "../../src/server/signup-policy";
 import { operatorApplyApproval, signUpByPhone } from "../../src/server/phone-auth";
 import { takeCapturedMails } from "../../src/server/email";
 
@@ -83,6 +87,7 @@ beforeAll(async () => {
   process.env.BETTER_AUTH_SECRET = TEST_SECRET;
   process.env.BETTER_AUTH_URL = ORIGIN;
   process.env.MAIL_TRANSPORT = "capture";
+  process.env.SIGNUP_REQUIRES_APPROVAL = "true"; // strict policy under test (signup-policy.ts)
   process.env.PLATFORM_OPERATOR_EMAILS = OPERATOR_EMAIL;
   void getAuth();
 }, 180_000);
@@ -167,3 +172,54 @@ describe("audit F1 — organization creation gate", () => {
     expect(await orgCountBySlug("phone-after-revoke")).toBe(0);
   });
 });
+
+describe("OPEN sign-up policy (default): nobody waits for an email that never comes", () => {
+  beforeAll(() => {
+    delete process.env.SIGNUP_REQUIRES_APPROVAL;
+  });
+  afterAll(() => {
+    process.env.SIGNUP_REQUIRES_APPROVAL = "true";
+  });
+
+  it("default = open; only SIGNUP_REQUIRES_APPROVAL=true turns the strict rule back on", () => {
+    expect(signupApprovalRequired({})).toBe(false);
+    expect(signupApprovalRequired({ SIGNUP_REQUIRES_APPROVAL: "TRUE" })).toBe(true);
+    expect(signupApprovalRequired({ SIGNUP_REQUIRES_APPROVAL: "false" })).toBe(false);
+  });
+
+  let ownerH: Headers;
+  let orgId: string;
+
+  it("an UNVERIFIED email customer creates their business right away", async () => {
+    const u = await emailSignup("Diel Client", "diel-open@example.cd");
+    ownerH = u.headers;
+    expect((await getMe(u.headers)).user).toMatchObject({ emailVerified: false, cleared: true });
+    orgId = (await runOnboarding(u.headers, onboardingBody("diel-shop"))).orgId;
+    expect(orgId).toBeTruthy();
+    await expect(createCategory(u.headers, { name: "Pagnes" })).resolves.toBeTruthy();
+  });
+
+  it("a WhatsApp customer (never approved) creates their business right away", async () => {
+    const p = await phoneSignup("Mama Phone", "0970000077");
+    await expect(runOnboarding(p.headers, onboardingBody("mama-shop"))).resolves.toMatchObject({ orgId: expect.any(String) });
+  });
+
+  it("an employee invited by the owner works right away — no email, no operator", async () => {
+    const inv = await inviteMember(ownerH, { email: "vendeur-open@example.cd", role: "seller" });
+    const emp = await emailSignup("Vendeur Ouvert", "vendeur-open@example.cd");
+    await acceptInvitation(emp.headers, { invitationId: inv.invitationId });
+    expect((await getMe(emp.headers)).organization?.id).toBe(orgId);
+    await expect(listCategories(emp.headers)).resolves.toBeTruthy();
+    // The owner keeps control: a suspended employee is blocked at once.
+    const m = await admin.query(`SELECT m.id FROM member m JOIN "user" u ON u.id = m.user_id WHERE u.email = 'vendeur-open@example.cd'`);
+    await setMemberStatus(ownerH, { memberId: m.rows[0].id, status: "suspended", reason: "Test" });
+    await expect(listCategories(emp.headers)).rejects.toBeTruthy();
+  });
+
+  it("isolation unchanged: a stranger still cannot accept someone else's invitation", async () => {
+    const inv = await inviteMember(ownerH, { email: "reserved@example.cd", role: "seller" });
+    const stranger = await emailSignup("Intrus", "intrus-open@example.cd");
+    await expect(acceptInvitation(stranger.headers, { invitationId: inv.invitationId })).rejects.toBeTruthy();
+  });
+});
+

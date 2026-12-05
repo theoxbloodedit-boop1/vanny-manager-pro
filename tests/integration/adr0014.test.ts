@@ -209,6 +209,7 @@ beforeAll(async () => {
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
   // ADR-0014: email delivery DISABLED (no Resend key present, transport "none").
   process.env.MAIL_TRANSPORT = "none";
+  process.env.SIGNUP_REQUIRES_APPROVAL = "true"; // strict policy under test (signup-policy.ts)
   delete process.env.RESEND_API_KEY;
   delete process.env.RESEND_FROM;
   // Swallow 57P01 (server-shutdown) on idle tenant-pool clients during the

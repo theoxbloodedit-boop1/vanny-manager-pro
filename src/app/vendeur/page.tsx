@@ -51,7 +51,7 @@ import { CashPanel } from "@/components/cash-panel";
 
 interface Me {
   authenticated: boolean;
-  user?: { name: string; email: string; emailVerified?: boolean; manuallyApproved?: boolean };
+  user?: { name: string; email: string; emailVerified?: boolean; manuallyApproved?: boolean; cleared?: boolean };
   organization?: {
     name: string;
     brandName?: string | null;
@@ -126,7 +126,7 @@ export default function VendeurPage() {
     queryFn: () => get<Me>("/api/me"),
   });
   const canAccessProtectedFeatures = Boolean(
-    me.data?.organization && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
+    me.data?.organization && (me.data.role === "owner" || me.data.user?.cleared || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
   );
   const approvalBlocked = Boolean(me.data?.organization && !canAccessProtectedFeatures);
 

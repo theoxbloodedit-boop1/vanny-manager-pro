@@ -1,4 +1,5 @@
 import { eq, inArray } from "drizzle-orm";
+import { isClearedToAct } from "./signup-policy";
 import { getAuthDb } from "../auth/db";
 import { getAuth } from "../auth";
 import { members, users } from "../db/schema/auth";
@@ -30,6 +31,8 @@ export interface Me {
     phone: string | null;
     /** ADR-0014/0016: operator-approved (distinct from emailVerified). */
     manuallyApproved: boolean;
+    /** May create a business / act (sign-up policy, see signup-policy.ts). */
+    cleared: boolean;
   };
   organization?: {
     id: string;
@@ -94,6 +97,10 @@ export async function getMe(headers: Headers): Promise<Me> {
       emailVerified: session.user.emailVerified,
       phone: flagRows[0]?.phone ?? null,
       manuallyApproved: flagRows[0]?.manuallyApproved ?? false,
+      cleared: isClearedToAct({
+        emailVerified: session.user.emailVerified,
+        manuallyApproved: flagRows[0]?.manuallyApproved ?? false,
+      }),
     },
     organization: null,
     role: null,
