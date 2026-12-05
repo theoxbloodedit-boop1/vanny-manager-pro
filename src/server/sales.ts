@@ -109,6 +109,7 @@ export async function listCustomers(headers: Headers, query: URLSearchParams) {
               eq(branchAccess.userId, userId),
               eq(branchAccess.orgId, orgId),
               eq(branchAccess.branchId, requestedBranchId),
+              eq(branchAccess.status, "active"),
             ),
           )
           .limit(1);
@@ -131,7 +132,7 @@ export async function listCustomers(headers: Headers, query: URLSearchParams) {
       const grants = await db
         .select({ branchId: branchAccess.branchId })
         .from(branchAccess)
-        .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId)));
+        .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId), eq(branchAccess.status, "active")));
       visibleBranchIds = [...new Set(grants.map((grant) => grant.branchId))];
       if (visibleBranchIds.length === 0) return [];
     }
@@ -248,10 +249,10 @@ export async function createSale(headers: Headers, raw: unknown) {
     // Explicit owner authority for monetary exceptions. Active promotions are
     // pre-approved by their creator and do not count as manual discounts.
     if (body.discountMinor && body.discountMinor > 0 && !body.promotionId) {
-      await authorize(db, { userId, permission: "sales.discount" });
+      await authorize(db, { userId, permission: "sales.discount", branchId: body.branchId });
     }
     if (body.paymentMethod === "credit") {
-      await authorize(db, { userId, permission: "sales.credit" });
+      await authorize(db, { userId, permission: "sales.credit", branchId: body.branchId });
     }
 
     // Resolve the seller (member id + display name) for the receipt.
@@ -371,7 +372,7 @@ export async function createSale(headers: Headers, raw: unknown) {
       (l) => l.standardPrice === null || l.input.unitPriceMinor !== l.standardPrice,
     );
     if (hasPriceOverride) {
-      await authorize(db, { userId, permission: "sales.price_override" });
+      await authorize(db, { userId, permission: "sales.price_override", branchId: body.branchId });
     }
 
     const saleId = uuidv7();
@@ -522,7 +523,7 @@ async function visibleSalesBranches(
   const grants = await db
     .select({ branchId: branchAccess.branchId })
     .from(branchAccess)
-    .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId)));
+    .where(and(eq(branchAccess.userId, userId), eq(branchAccess.orgId, orgId), eq(branchAccess.status, "active")));
   const allowed = grants.map((grant) => grant.branchId);
   if (requestedBranchId && !allowed.includes(requestedBranchId)) {
     throw new ApiError(403, "FORBIDDEN", "Vous n’avez pas accès aux ventes de cette succursale.");
@@ -679,7 +680,8 @@ function periodStart(period: string | null, timeZone: string): Date | null {
 export async function cancelSale(headers: Headers, saleId: string, reason?: string) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "sales.cancel" });
+    // 0024 — authorized below against the sale's OWN branch (the role of the
+    // assignment there), not the person's main role. RLS keeps it in-org.
 
     const [sale] = await db
       .select({
@@ -696,6 +698,8 @@ export async function cancelSale(headers: Headers, saleId: string, reason?: stri
       .where(and(eq(sales.id, saleId), eq(sales.orgId, orgId)))
       .limit(1);
     if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
+    // 0024 — the right must hold in the sale's OWN branch (assignment role).
+    await authorize(db, { userId, permission: "sales.cancel", branchId: sale.branchId });
     if (sale.status !== "completed") {
       throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être annulée.");
     }
@@ -778,7 +782,7 @@ export async function cancelSale(headers: Headers, saleId: string, reason?: stri
 export async function refundSale(headers: Headers, saleId: string, reason?: string) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "sales.refund" });
+    // 0024 — authorized below against the sale's OWN branch.
 
     const [sale] = await db
       .select({
@@ -795,6 +799,8 @@ export async function refundSale(headers: Headers, saleId: string, reason?: stri
       .where(and(eq(sales.id, saleId), eq(sales.orgId, orgId)))
       .limit(1);
     if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
+    // 0024 — the right must hold in the sale's OWN branch (assignment role).
+    await authorize(db, { userId, permission: "sales.refund", branchId: sale.branchId });
     if (sale.status !== "completed") {
       throw new ApiError(409, "INVALID_STATE", "Cette vente n'est pas en état de être remboursée.");
     }

@@ -17,3 +17,4 @@ export * from "./sales";
 export * from "./receivables";
 export * from "./sections";
 export * from "./team";
+export * from "./branch-ops";

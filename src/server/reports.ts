@@ -20,10 +20,10 @@
  * Chaque fonction est tenant-scoped (org_id via RLS) et gated par
  * `authorize()` (`reports.view`).
  */
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { withTenantDb } from "../db/tenant";
 import { requireActiveOrg } from "./members";
-import { authorize } from "./rbac/authorize";
+import { authorizeBranchScope } from "./rbac/authorize";
 import { sales, salesItems, customers } from "../db/schema/sales";
 import { products } from "../db/schema/catalog";
 import { branches, organizations } from "../db/schema/org";
@@ -72,7 +72,7 @@ async function caForPeriod(
   db: import("../db/tenant").TenantDb,
   orgId: string,
   start: Date | null,
-  branchId: string | null,
+  branchIds: string[] | null,
 ): Promise<{
   revenue: { USD: number; CDF: number; total: number | null };
   count: number;
@@ -82,7 +82,7 @@ async function caForPeriod(
     eq(sales.orgId, orgId),
     eq(sales.status, "completed"),
     ...(start ? [gte(sales.createdAt, start)] : []),
-    ...(branchId ? [eq(sales.branchId, branchId)] : []),
+    ...(branchIds ? [inArray(sales.branchId, branchIds)] : []),
   ];
   const rows = await db
     .select({
@@ -118,7 +118,10 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
   const branchId = query.get("branchId") ?? null;
 
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "reports.view" });
+    // 0024 — Owner/Admin: whole company. Others: ONLY the branches where
+    // their assignment allows reports (a branch manager sees his branch).
+    const scope = await authorizeBranchScope(db, { userId, permission: "reports.view", branchId });
+    const branchIds = scope.branchIds;
     const [organization] = await db.select({ timezone: organizations.timezone }).from(organizations)
       .where(eq(organizations.id, orgId)).limit(1);
     const timeZone = organization?.timezone ?? "Africa/Kinshasa";
@@ -130,11 +133,11 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
     const monthBounds = { start: calendarPeriodStart("month", timeZone) };
     const yearBounds = { start: calendarPeriodStart("year", timeZone) };
     const [day, week, month, year, all] = await Promise.all([
-      caForPeriod(db, orgId, dayBounds.start, branchId),
-      caForPeriod(db, orgId, weekBounds.start, branchId),
-      caForPeriod(db, orgId, monthBounds.start, branchId),
-      caForPeriod(db, orgId, yearBounds.start, branchId),
-      caForPeriod(db, orgId, null, branchId),
+      caForPeriod(db, orgId, dayBounds.start, branchIds),
+      caForPeriod(db, orgId, weekBounds.start, branchIds),
+      caForPeriod(db, orgId, monthBounds.start, branchIds),
+      caForPeriod(db, orgId, yearBounds.start, branchIds),
+      caForPeriod(db, orgId, null, branchIds),
     ]);
 
     // CA de la période sélectionnée (pour panier moyen etc.).
@@ -154,7 +157,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       eq(sales.orgId, orgId),
       eq(sales.status, "completed"),
       ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
-      ...(branchId ? [eq(sales.branchId, branchId)] : []),
+      ...(branchIds ? [inArray(sales.branchId, branchIds)] : []),
     ];
     const productRows = await db
       .select({
@@ -229,7 +232,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       eq(expenses.orgId, orgId),
       ...(bounds.start ? [gte(expenses.createdAt, bounds.start)] : []),
     ];
-    if (branchId) expenseConds.push(eq(expenses.branchId, branchId));
+    if (branchIds) expenseConds.push(inArray(expenses.branchId, branchIds));
     const expenseRows = await db
       .select({ currency: expenses.currency, amount: sql<number>`sum(${expenses.amountMinor})::bigint` })
       .from(expenses)
@@ -239,7 +242,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
 
     // ---- Clients + créances ---------------------------------------------
     const customerConds = [eq(customers.orgId, orgId)];
-    if (branchId) customerConds.push(eq(customers.branchId, branchId));
+    if (branchIds) customerConds.push(inArray(customers.branchId, branchIds));
     const [customerCount, receivableRow] = await Promise.all([
       db
         .select({ n: sql<number>`count(*)::int` })
@@ -261,10 +264,17 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         -- 0022: stock is in BASE units; cost is per SALE unit (= unit_factor base units).
         coalesce(round(sum(case when p.cost_usd_minor is not null then bs.qty * p.cost_usd_minor::numeric / p.unit_factor else 0 end)), 0)::bigint as usd,
         coalesce(round(sum(case when p.cost_cdf_minor is not null then bs.qty * p.cost_cdf_minor::numeric / p.unit_factor else 0 end)), 0)::bigint as cdf
-      from branch_stock bs
+      -- Same projection as the branch_stock view, computed from the ledger
+      -- itself: the runtime role may lack SELECT on the VIEW in production
+      -- (PG-42501 on Rapports) while it always reads stock_movements.
+      from (
+        select m.product_id, sum(m.qty_delta) as qty
+        from stock_movements m
+        where m.org_id = ${orgId}
+          ${branchIds ? sql`and m.branch_id in (${sql.join(branchIds.map((id) => sql`${id}::uuid`), sql`, `)})` : sql``}
+        group by m.branch_id, m.product_id
+      ) bs
       join products p on p.id = bs.product_id
-      where bs.org_id = ${orgId}
-        ${branchId ? sql`and bs.branch_id = ${branchId}` : sql``}
     `);
     const stockValueResult = stockValueRow.rows[0] as { usd?: number; cdf?: number } | undefined;
     const stockValue = { USD: toNum(stockValueResult?.usd), CDF: toNum(stockValueResult?.cdf) };
@@ -284,7 +294,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
         eq(sales.orgId, orgId),
         eq(sales.status, "completed"),
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
-        ...(branchId ? [eq(sales.branchId, branchId)] : []),
+        ...(branchIds ? [inArray(sales.branchId, branchIds)] : []),
       ))
       .groupBy(branches.id, branches.name, sales.currency)
       .orderBy(desc(sql`sum(${sales.totalMinor} - ${sales.discountMinor})`));
@@ -303,7 +313,7 @@ export async function reportsOverview(headers: Headers, query: URLSearchParams) 
       .where(and(
         eq(sales.orgId, orgId),
         ...(bounds.start ? [gte(sales.createdAt, bounds.start)] : []),
-        ...(branchId ? [eq(sales.branchId, branchId)] : []),
+        ...(branchIds ? [inArray(sales.branchId, branchIds)] : []),
       ))
       .groupBy(sales.sellerName, sales.currency)
       .orderBy(desc(sql`sum(case when ${sales.status} = 'completed' then ${sales.totalMinor} - ${sales.discountMinor} else 0 end)`));

@@ -17,7 +17,7 @@
  * serializes concurrent transfers/adjustments of the same product so the
  * check-then-write cannot interleave.
  */
-import { desc, eq, sql } from "drizzle-orm";
+import { desc, eq, inArray, sql } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb, type TenantDb } from "../db/tenant";
 import { branches } from "../db/schema/org";
@@ -25,7 +25,8 @@ import { branchProductSettings, productBatches, productVariants, products, stock
 import { uuidv7 } from "../lib/uuid";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
-import { authorize } from "./rbac/authorize";
+import { AuthorizationError, authorize, authorizeBranchScope } from "./rbac/authorize";
+import { stockTransferItems, stockTransfers } from "../db/schema/branch-ops";
 import { milliToBase, toMilli } from "../lib/catalog-units";
 import {
   assertBatchOf,
@@ -253,7 +254,11 @@ export async function listStock(headers: Headers, query: URLSearchParams) {
   const { userId, orgId } = await requireActiveOrg(headers);
   const branchId = query.get("branchId") ?? undefined;
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "inventory.view" });
+    // 0024 — a person sees the stock of the branches where they may see it.
+    const scope = await authorizeBranchScope(db, { userId, permission: "inventory.view", branchId });
+    const scopeSql = scope.branchIds
+      ? sql`and m.branch_id in (${sql.join(scope.branchIds.map((id) => sql`${id}::uuid`), sql`, `)})`
+      : sql``;
 
     const branchRows = await db
       .select({ id: branches.id, name: branches.name })
@@ -271,7 +276,7 @@ export async function listStock(headers: Headers, query: URLSearchParams) {
       from stock_movements m
       join products p on p.id = m.product_id
       where m.org_id = ${orgId}
-        ${branchId ? sql`and m.branch_id = ${branchId}` : sql``}
+        ${scopeSql}
       group by m.branch_id, m.product_id, (case when p.item_type = 'variant' then m.variant_id end)
     `);
     const pos = rows as Position[];
@@ -376,7 +381,7 @@ export async function listMovements(headers: Headers, query: URLSearchParams) {
   const limit = Math.min(Number(query.get("limit") ?? 50) || 50, 200);
   const branchId = query.get("branchId") ?? undefined;
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "inventory.view" });
+    const scope = await authorizeBranchScope(db, { userId, permission: "inventory.view", branchId });
     const rows = await db
       .select({
         id: stockMovements.id,
@@ -401,7 +406,7 @@ export async function listMovements(headers: Headers, query: URLSearchParams) {
       .leftJoin(products, eq(stockMovements.productId, products.id))
       .leftJoin(productVariants, eq(stockMovements.variantId, productVariants.id))
       .leftJoin(productBatches, eq(stockMovements.batchId, productBatches.id))
-      .where(branchId ? eq(stockMovements.branchId, branchId) : undefined)
+      .where(scope.branchIds ? inArray(stockMovements.branchId, scope.branchIds) : undefined)
       .orderBy(desc(stockMovements.createdAt))
       .limit(limit);
     return rows;
@@ -492,52 +497,7 @@ export async function transferStock(headers: Headers, raw: unknown) {
       branchId: body.toBranchId,
     });
 
-    // Validate branches and products up front (before taking any lock).
-    await assertBranch(db, body.fromBranchId);
-    await assertBranch(db, body.toBranchId);
-    const seen = new Set<string>();
-    const resolved: Array<{
-      productId: string;
-      qty: number;
-      scope: StockScope;
-      variantId: string | null;
-      batchId: string | null;
-    }> = [];
-    for (const item of body.items) {
-      const key = `${item.productId}:${item.variantId ?? ""}:${item.batchId ?? ""}`;
-      if (seen.has(key)) {
-        throw new ApiError(
-          400,
-          "DUPLICATE_ITEM",
-          "Un produit apparaît deux fois dans le transfert.",
-        );
-      }
-      seen.add(key);
-      const product = await assertIsGoods(db, item.productId, orgId);
-      const r = await resolveScope(db, orgId, product, item);
-      resolved.push({
-        productId: item.productId,
-        qty: baseQty(item.qty, product.unitFactor, product.unit),
-        ...r,
-      });
-    }
-
-    // Lock each product before reading its stock (sorted: no lock-order deadlock).
-    for (const pid of [...new Set(resolved.map((r) => r.productId))].sort()) {
-      await lockProduct(db, orgId, pid);
-    }
-
-    // Stock at the origin must cover every item (in its scope).
-    for (const item of resolved) {
-      const avail = await qtyInScope(db, orgId, body.fromBranchId, item.productId, item.scope);
-      if (avail < item.qty) {
-        throw new ApiError(
-          409,
-          "INSUFFICIENT_STOCK",
-          `Stock insuffisant à la succursale d'origine : ${avail} disponibles, ${item.qty} demandés.`,
-        );
-      }
-    }
+    const resolved = await prepareTransferItems(db, orgId, body);
 
     // Both branches move together: one pair of rows per item.
     const written: string[] = [];
@@ -577,3 +537,272 @@ export async function transferStock(headers: Headers, raw: unknown) {
     return { reference: transferRef, movements: written };
   });
 }
+
+/**
+ * Shared by the immediate and the 2-step transfer: validates both branches,
+ * resolves every item (unit, variant, lot), locks the products (sorted, no
+ * deadlock) and checks the stock at the origin covers everything.
+ */
+type TransferLine = {
+  productId: string;
+  qty: number;
+  scope: StockScope;
+  variantId: string | null;
+  batchId: string | null;
+};
+
+async function prepareTransferItems(
+  db: TenantDb,
+  orgId: string,
+  body: { fromBranchId: string; toBranchId: string; items: z.infer<typeof transferItem>[] },
+): Promise<TransferLine[]> {
+  await assertBranch(db, body.fromBranchId);
+  await assertBranch(db, body.toBranchId);
+  const seen = new Set<string>();
+  const resolved: TransferLine[] = [];
+  for (const item of body.items) {
+    const key = `${item.productId}:${item.variantId ?? ""}:${item.batchId ?? ""}`;
+    if (seen.has(key)) {
+      throw new ApiError(400, "DUPLICATE_ITEM", "Un produit apparaît deux fois dans le transfert.");
+    }
+    seen.add(key);
+    const product = await assertIsGoods(db, item.productId, orgId);
+    const r = await resolveScope(db, orgId, product, item);
+    resolved.push({ productId: item.productId, qty: baseQty(item.qty, product.unitFactor, product.unit), ...r });
+  }
+  for (const pid of [...new Set(resolved.map((r) => r.productId))].sort()) {
+    await lockProduct(db, orgId, pid);
+  }
+  for (const item of resolved) {
+    const avail = await qtyInScope(db, orgId, body.fromBranchId, item.productId, item.scope);
+    if (avail < item.qty) {
+      throw new ApiError(
+        409,
+        "INSUFFICIENT_STOCK",
+        `Stock insuffisant à la succursale d'origine : ${avail} disponibles, ${item.qty} demandés.`,
+      );
+    }
+  }
+  return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// 0024 — Two-step transfer: SHIP (stock leaves the origin) → RECEIVE (stock
+// enters the destination) or CANCEL (stock goes back to the origin).
+// Every step writes append-only stock_movements rows with the transfer
+// reference; the transfer row only tracks its status (who / when).
+// ---------------------------------------------------------------------------
+
+const shipBody = z
+  .object({
+    fromBranchId: z.string().uuid(),
+    toBranchId: z.string().uuid(),
+    items: z.array(transferItem).min(1).max(100),
+    note: z.string().max(300).optional(),
+    /** Client-generated key: a double tap / retry never ships twice. */
+    idempotencyKey: z.string().min(8).max(80).optional(),
+  })
+  .strict()
+  .refine((b) => b.fromBranchId !== b.toBranchId, {
+    message: "Un transfert part et arrive en deux succursales distinctes.",
+    path: ["toBranchId"],
+  });
+
+export async function shipTransfer(headers: Headers, raw: unknown) {
+  const body = shipBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    // Shipping needs the right at the ORIGIN only: the destination receives.
+    await authorize(db, { userId, permission: "inventory.transfer", branchId: body.fromBranchId });
+    if (body.idempotencyKey) {
+      const [dup] = await db
+        .select({ id: stockTransfers.id, reference: stockTransfers.reference, status: stockTransfers.status })
+        .from(stockTransfers)
+        .where(eq(stockTransfers.idempotencyKey, body.idempotencyKey))
+        .limit(1);
+      if (dup) return { id: dup.id, reference: dup.reference, status: dup.status, replayed: true };
+    }
+    const [dest] = await db.select({ isActive: branches.isActive }).from(branches).where(eq(branches.id, body.toBranchId)).limit(1);
+    if (dest && dest.isActive === false) {
+      throw new ApiError(409, "BRANCH_INACTIVE", "La succursale de destination est désactivée.");
+    }
+    const lines = await prepareTransferItems(db, orgId, body);
+    const id = uuidv7();
+    const reference = `TRF-${id.slice(-8).toUpperCase()}`;
+    await db.insert(stockTransfers).values({
+      id,
+      orgId,
+      reference,
+      fromBranchId: body.fromBranchId,
+      toBranchId: body.toBranchId,
+      status: "in_transit",
+      note: body.note ?? null,
+      idempotencyKey: body.idempotencyKey ?? null,
+      shippedBy: userId,
+    });
+    for (const l of lines) {
+      await db.insert(stockTransferItems).values({
+        id: uuidv7(),
+        orgId,
+        transferId: id,
+        productId: l.productId,
+        variantId: l.variantId,
+        batchId: l.batchId,
+        qty: l.qty,
+      });
+      await db.insert(stockMovements).values({
+        id: uuidv7(),
+        orgId,
+        branchId: body.fromBranchId,
+        productId: l.productId,
+        variantId: l.variantId,
+        batchId: l.batchId,
+        counterpartyBranchId: body.toBranchId,
+        type: "transfer_out",
+        qtyDelta: -l.qty,
+        reference,
+        reason: "Expédié — en route",
+        createdById: userId,
+      });
+    }
+    return { id, reference, status: "in_transit" as const, replayed: false };
+  });
+}
+
+const transferActionBody = z.object({ id: z.string().uuid() }).strict();
+
+/** Lock the transfer row and fail unless it is still in transit (no double receive / cancel). */
+async function lockInTransit(db: TenantDb, id: string) {
+  const { rows } = await db.execute(sql`
+    select id::text as id, from_branch_id::text as from_branch_id, to_branch_id::text as to_branch_id,
+           status, reference
+    from stock_transfers where id = ${id}::uuid for update
+  `);
+  const t = (rows as Array<{ id: string; from_branch_id: string; to_branch_id: string; status: string; reference: string }>)[0];
+  if (!t) throw new ApiError(404, "NOT_FOUND", "Transfert introuvable.");
+  if (t.status !== "in_transit") {
+    throw new ApiError(
+      409,
+      "TRANSFER_ALREADY_CLOSED",
+      t.status === "received" ? "Ce transfert a déjà été reçu." : "Ce transfert a été annulé.",
+    );
+  }
+  return t;
+}
+
+export async function receiveTransfer(headers: Headers, raw: unknown) {
+  const body = transferActionBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    const t = await lockInTransit(db, body.id);
+    // Receiving = checking goods INTO your branch: the transfer right, or the
+    // stock-adjust right of a branch manager, at the DESTINATION.
+    try {
+      await authorize(db, { userId, permission: "inventory.transfer", branchId: t.to_branch_id });
+    } catch (e) {
+      if (!(e instanceof AuthorizationError) || e.reason !== "FORBIDDEN") throw e;
+      await authorize(db, { userId, permission: "inventory.adjust", branchId: t.to_branch_id });
+    }
+    const items = await db.select().from(stockTransferItems).where(eq(stockTransferItems.transferId, t.id));
+    for (const it of items) {
+      await db.insert(stockMovements).values({
+        id: uuidv7(),
+        orgId,
+        branchId: t.to_branch_id,
+        productId: it.productId,
+        variantId: it.variantId,
+        batchId: it.batchId,
+        counterpartyBranchId: t.from_branch_id,
+        type: "transfer_in",
+        qtyDelta: it.qty,
+        reference: t.reference,
+        reason: "Reçu",
+        createdById: userId,
+      });
+    }
+    await db
+      .update(stockTransfers)
+      .set({ status: "received", receivedBy: userId, receivedAt: new Date() })
+      .where(eq(stockTransfers.id, t.id));
+    return { id: t.id, reference: t.reference, status: "received" as const };
+  });
+}
+
+export async function cancelTransfer(headers: Headers, raw: unknown) {
+  const body = transferActionBody.parse(raw);
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    const t = await lockInTransit(db, body.id);
+    await authorize(db, { userId, permission: "inventory.transfer", branchId: t.from_branch_id });
+    const items = await db.select().from(stockTransferItems).where(eq(stockTransferItems.transferId, t.id));
+    for (const it of items) {
+      // The goods come back to the origin: a compensating entry, never an edit.
+      await db.insert(stockMovements).values({
+        id: uuidv7(),
+        orgId,
+        branchId: t.from_branch_id,
+        productId: it.productId,
+        variantId: it.variantId,
+        batchId: it.batchId,
+        counterpartyBranchId: t.to_branch_id,
+        type: "transfer_in",
+        qtyDelta: it.qty,
+        reference: t.reference,
+        reason: "Transfert annulé — retour",
+        createdById: userId,
+      });
+    }
+    await db
+      .update(stockTransfers)
+      .set({ status: "cancelled", cancelledBy: userId, cancelledAt: new Date() })
+      .where(eq(stockTransfers.id, t.id));
+    return { id: t.id, reference: t.reference, status: "cancelled" as const };
+  });
+}
+
+/** Transfers touching the branches the caller may see (newest first). */
+export async function listTransfers(headers: Headers, query: URLSearchParams) {
+  const { userId, orgId } = await requireActiveOrg(headers);
+  const branchId = query.get("branchId") ?? undefined;
+  return withTenantDb(orgId, async (db) => {
+    const scope = await authorizeBranchScope(db, { userId, permission: "inventory.view", branchId });
+    const where = scope.branchIds
+      ? sql`(${inArray(stockTransfers.fromBranchId, scope.branchIds)} or ${inArray(stockTransfers.toBranchId, scope.branchIds)})`
+      : undefined;
+    const rows = await db.select().from(stockTransfers).where(where).orderBy(desc(stockTransfers.shippedAt)).limit(100);
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const items = await db
+      .select({
+        transferId: stockTransferItems.transferId,
+        productId: stockTransferItems.productId,
+        qty: stockTransferItems.qty,
+        productName: sql<string>`${products.name}`,
+        variantName: sql<string | null>`${productVariants.name}`,
+      })
+      .from(stockTransferItems)
+      .leftJoin(products, eq(stockTransferItems.productId, products.id))
+      .leftJoin(productVariants, eq(stockTransferItems.variantId, productVariants.id))
+      .where(inArray(stockTransferItems.transferId, ids));
+    const names = new Map((await db.select({ id: branches.id, name: branches.name }).from(branches)).map((b) => [b.id, b.name]));
+    return rows.map((r) => ({
+      id: r.id,
+      reference: r.reference,
+      status: r.status,
+      fromBranchId: r.fromBranchId,
+      fromBranchName: names.get(r.fromBranchId) ?? "—",
+      toBranchId: r.toBranchId,
+      toBranchName: names.get(r.toBranchId) ?? "—",
+      note: r.note,
+      shippedAt: r.shippedAt,
+      receivedAt: r.receivedAt,
+      cancelledAt: r.cancelledAt,
+      items: items.filter((i) => i.transferId === r.id).map((i) => ({
+        productId: i.productId,
+        name: i.variantName ? `${i.productName} · ${i.variantName}` : i.productName,
+        qty: i.qty,
+      })),
+    }));
+  });
+}
+

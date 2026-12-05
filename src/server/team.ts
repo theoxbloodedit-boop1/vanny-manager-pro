@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { writeAssignmentHistory } from "./branch-history";
 import * as z from "zod";
 import { withTenantDb, type TenantDb } from "../db/tenant";
 import { members } from "../db/schema/auth";
@@ -167,8 +168,12 @@ export async function revokeBranchAccess(headers: Headers, raw: unknown) {
     const removed = await db
       .delete(branchAccess)
       .where(and(eq(branchAccess.branchId, body.branchId), eq(branchAccess.userId, body.userId)))
-      .returning({ id: branchAccess.id });
+      .returning({ id: branchAccess.id, role: branchAccess.role, jobTitle: branchAccess.jobTitle });
     const [b] = await db.select({ name: branches.name }).from(branches).where(eq(branches.id, body.branchId)).limit(1);
+    // 0024 — the assignment row goes, its trace stays (immutable history).
+    if (removed[0]) {
+      await writeAssignmentHistory(db, { orgId, branchId: body.branchId, branchName: b?.name ?? null, userId: body.userId, action: "revoked", role: removed[0].role, jobTitle: removed[0].jobTitle, actorId: userId });
+    }
     await db.insert(activityLog).values({ orgId, actorId: userId, action: "Accès succursale retiré", detail: { userId: body.userId, branchId: body.branchId, branch: b?.name ?? null } });
     return { ok: true, removed: removed.length };
   });

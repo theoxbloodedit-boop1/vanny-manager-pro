@@ -5,9 +5,9 @@
  * gated par authorize() (ADR-0001 binding rule 1).
  */
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { requireActiveOrg } from "./members";
-import { authorize } from "./rbac/authorize";
+import { authorize, authorizeBranchScope } from "./rbac/authorize";
 import { withTenantDb } from "../db/tenant";
 import { expenses, suppliers, devices, activityLog } from "@/db/schema/sections";
 import { z } from "zod";
@@ -17,8 +17,13 @@ import { z } from "zod";
 export async function listExpenses(headers: Headers) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "expenses.view" });
-    return db.select().from(expenses).orderBy(desc(expenses.createdAt));
+    // 0024 — a branch manager sees the expenses of HIS branches only.
+    const scope = await authorizeBranchScope(db, { userId, permission: "expenses.view" });
+    return db
+      .select()
+      .from(expenses)
+      .where(scope.branchIds ? inArray(expenses.branchId, scope.branchIds) : undefined)
+      .orderBy(desc(expenses.createdAt));
   });
 }
 
@@ -35,7 +40,14 @@ export async function createExpense(headers: Headers, raw: unknown) {
   const body = expenseBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "expenses.create" });
+    if (body.branchId) {
+      await authorize(db, { userId, permission: "expenses.create", branchId: body.branchId });
+    } else {
+      // Company-level expense (no branch): only the people who pilot the
+      // whole company. Before 0024 this call always failed (branch-scoped
+      // permission checked without a branch → 403 for everyone).
+      await authorize(db, { userId, permission: "branches.manage" });
+    }
     const [row] = await db
       .insert(expenses)
       .values({

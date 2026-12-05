@@ -2,18 +2,22 @@ import { eq, inArray, or, sql, desc, and, type SQL } from "drizzle-orm";
 import * as z from "zod";
 import { getAuthDb } from "../auth/db";
 import { getAuth } from "../auth";
-import { withTenantDb } from "../db/tenant";
+import { withTenantDb, type TenantDb } from "../db/tenant";
 import { branches, branchAccess, organizations } from "../db/schema/org";
 import { invitations, members, users } from "../db/schema/auth";
-import { cashSessions } from "../db/schema/cash";
 import { activityLog } from "../db/schema/sections";
 import { customers } from "../db/schema/sales";
 import { uuidv7 } from "../lib/uuid";
-import { ApiError } from "./errors";
+import { ApiError, isUniqueViolation } from "./errors";
 import { isManuallyApproved } from "./manual-approval";
 import { normalizePhone, PhoneError } from "./phone";
 import { authorize } from "./rbac/authorize";
-import { ROLES, type Role } from "./rbac/permissions";
+import { ROLES, ROLE_LABELS, isOrgWideRole, parseRoleList, type Role } from "./rbac/permissions";
+import { activities } from "../db/schema/catalog";
+import { branchActivities } from "../db/schema/branch-ops";
+import { SECTORS, type Sector } from "../lib/catalog-templates";
+import { insertActivityWithCategories } from "./activity-seed";
+import { writeAssignmentHistory } from "./branch-history";
 
 /**
  * Services over branches, members and invitations (ROADMAP 1.4/1.5).
@@ -83,82 +87,245 @@ export async function requireActiveOrg(headers: Headers): Promise<{
 // Branches
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Branches (succursales) — 0024: code, activity, currencies, manager.
+// ---------------------------------------------------------------------------
+
+const currencyList = z.array(z.enum(["USD", "CDF"])).min(1).max(2);
+const branchCode = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9_-]{1,20}$/, "Code : lettres, chiffres, - ou _ (20 max).");
+
 const branchBody = z.object({
-  name: z.string().min(1).max(120),
+  name: z.string().trim().min(1).max(120),
   address: z.string().max(500).optional(),
   phone: z.string().max(32).optional(),
+  code: branchCode.optional(),
+  /** Existing activity sold here (main trade). */
+  primaryActivityId: z.string().uuid().optional(),
+  /** OR create the activity on the fly (its sector seeds the categories). */
+  newActivity: z.object({ sector: z.enum(SECTORS as unknown as [Sector, ...Sector[]]), name: z.string().trim().min(1).max(80).optional() }).optional(),
+  /** Other activities also sold in this branch (each = its own unit). */
+  activityIds: z.array(z.string().uuid()).max(10).optional(),
+  managerUserId: z.string().min(1).max(100).optional(),
+  allowedCurrencies: currencyList.optional(),
+  isActive: z.boolean().optional(),
 });
 
+/**
+ * Branches the caller may work in, with HIS role there (0024).
+ * Owner / Admin: every branch. Employee: only his assignments (a suspended
+ * assignment is listed with status "suspended" so the screen can explain it).
+ * A legacy seat with no assignment at all keeps the old behaviour (all names).
+ */
 export async function listBranches(headers: Headers) {
-  const { orgId } = await requireActiveOrg(headers);
-  return withTenantDb(orgId, (db) => db.select().from(branches));
+  const { userId, orgId } = await requireActiveOrg(headers);
+  return withTenantDb(orgId, async (db) => {
+    const [m] = await db.select({ role: members.role }).from(members).where(eq(members.userId, userId)).limit(1);
+    if (!m) throw new ApiError(403, "NOT_A_MEMBER", "Vous n’êtes pas membre de cette organisation.");
+    const all = await db.select().from(branches).orderBy(branches.createdAt);
+    const links = await db
+      .select({ branchId: branchActivities.branchId, activityId: activities.id, name: activities.name, sector: activities.sector })
+      .from(branchActivities)
+      .innerJoin(activities, eq(branchActivities.activityId, activities.id));
+    const mine = await db
+      .select({ branchId: branchAccess.branchId, role: branchAccess.role, jobTitle: branchAccess.jobTitle, status: branchAccess.status })
+      .from(branchAccess)
+      .where(eq(branchAccess.userId, userId));
+    const mineBy = new Map(mine.map((a) => [a.branchId, a]));
+    const orgWide = isOrgWideRole(m.role);
+    const mainRole = parseRoleList(m.role)[0] ?? "seller";
+    const visible = orgWide || mine.length === 0 ? all : all.filter((b) => mineBy.has(b.id));
+    return visible.map((b) => {
+      const a = mineBy.get(b.id);
+      const myRole = (orgWide ? mainRole : (a?.role ?? mainRole)) as Role;
+      return {
+        ...b,
+        activities: links.filter((l) => l.branchId === b.id).map((l) => ({ id: l.activityId, name: l.name, sector: l.sector })),
+        myRole,
+        myRoleLabel: ROLE_LABELS[myRole] ?? myRole,
+        myJobTitle: a?.jobTitle ?? null,
+        myStatus: orgWide ? "active" : (a?.status ?? "active"),
+      };
+    });
+  });
 }
 
+async function assertActivities(db: TenantDb, ids: string[]) {
+  if (ids.length === 0) return;
+  const rows = await db.select({ id: activities.id }).from(activities).where(inArray(activities.id, ids));
+  if (rows.length !== new Set(ids).size) throw new ApiError(400, "INVALID_ACTIVITY", "Activité introuvable.");
+}
+
+async function assertMemberUser(db: TenantDb, uid: string) {
+  const [m] = await db.select({ role: members.role }).from(members).where(eq(members.userId, uid)).limit(1);
+  if (!m) throw new ApiError(400, "NOT_A_MEMBER", "Cet utilisateur n’est pas membre de l’organisation");
+  return m;
+}
+
+/** Replace the set of activities sold in a branch (primary first). */
+async function syncBranchActivities(db: TenantDb, orgId: string, branchId: string, ids: string[]) {
+  await db.delete(branchActivities).where(eq(branchActivities.branchId, branchId));
+  for (const activityId of [...new Set(ids)]) {
+    await db.insert(branchActivities).values({ id: uuidv7(), orgId, branchId, activityId }).onConflictDoNothing();
+  }
+}
+
+/** Give the manager a "manager" assignment in this branch (never touches an Owner/Admin). */
+async function ensureManagerAssignment(db: TenantDb, orgId: string, branchId: string, branchName: string, managerUserId: string, actorId: string) {
+  const m = await assertMemberUser(db, managerUserId);
+  if (isOrgWideRole(m.role)) return; // Owner / Admin already pilot every branch.
+  const [existing] = await db
+    .select({ id: branchAccess.id, role: branchAccess.role })
+    .from(branchAccess)
+    .where(and(eq(branchAccess.branchId, branchId), eq(branchAccess.userId, managerUserId)))
+    .limit(1);
+  if (existing) {
+    if (existing.role === "manager") return;
+    await db
+      .update(branchAccess)
+      .set({ role: "manager", status: "active", updatedBy: actorId, updatedAt: new Date() })
+      .where(eq(branchAccess.id, existing.id));
+    await writeAssignmentHistory(db, { orgId, branchId, branchName, userId: managerUserId, action: "updated", role: "manager", detail: { reason: "Gérant de la succursale" }, actorId });
+    return;
+  }
+  await db.insert(branchAccess).values({ id: uuidv7(), orgId, branchId, userId: managerUserId, grantedBy: actorId, role: "manager", updatedBy: actorId });
+  await writeAssignmentHistory(db, { orgId, branchId, branchName, userId: managerUserId, action: "assigned", role: "manager", detail: { reason: "Gérant de la succursale" }, actorId });
+}
+
+function mapBranchConflict(e: unknown): never {
+  if (isUniqueViolation(e, "branches_org_code_uq")) {
+    throw new ApiError(409, "BRANCH_CODE_EXISTS", "Ce code de succursale est déjà utilisé.");
+  }
+  if (isUniqueViolation(e, "branches_org_name_uq")) {
+    throw new ApiError(409, "BRANCH_EXISTS", "Une succursale porte déjà ce nom.");
+  }
+  throw e;
+}
+
+/**
+ * Create a branch inside the CURRENT company (never a new org / owner).
+ * One transaction: branch + its activities (an activity can be created on the
+ * fly: its sector seeds the categories, forms and units) + the manager's
+ * assignment. Stock starts at zero (ledger), the cash register is created on
+ * the first cash opening.
+ */
 export async function createBranch(headers: Headers, raw: unknown) {
   const body = branchBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
   const id = uuidv7();
-  await withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "branches.manage" });
-    await db
-      .insert(branches)
-      .values({ id, orgId, name: body.name, address: body.address, phone: body.phone });
-  });
-  return { branchId: id };
+  try {
+    return await withTenantDb(orgId, async (db) => {
+      await authorize(db, { userId, permission: "branches.manage" });
+      let primaryActivityId = body.primaryActivityId ?? null;
+      let createdActivity: { id: string; name: string; createdCategories: number } | null = null;
+      if (body.newActivity) {
+        await authorize(db, { userId, permission: "categories.manage" });
+        createdActivity = await insertActivityWithCategories(db, { orgId, userId, sector: body.newActivity.sector, name: body.newActivity.name });
+        primaryActivityId = createdActivity.id;
+      }
+      const activityIds = [...(primaryActivityId ? [primaryActivityId] : []), ...(body.activityIds ?? [])];
+      await assertActivities(db, activityIds);
+      if (body.managerUserId) await assertMemberUser(db, body.managerUserId);
+      await db.insert(branches).values({
+        id,
+        orgId,
+        name: body.name,
+        address: body.address,
+        phone: body.phone,
+        code: body.code ? body.code.toUpperCase() : null,
+        primaryActivityId,
+        allowedCurrencies: body.allowedCurrencies ?? ["USD", "CDF"],
+        managerUserId: body.managerUserId ?? null,
+        isActive: body.isActive ?? true,
+      });
+      await syncBranchActivities(db, orgId, id, activityIds);
+      if (body.managerUserId) await ensureManagerAssignment(db, orgId, id, body.name, body.managerUserId, userId);
+      await db.insert(activityLog).values({ orgId, actorId: userId, action: "Succursale créée", detail: { branchId: id, name: body.name, code: body.code ?? null, activities: activityIds } });
+      return { branchId: id, activityId: primaryActivityId, createdActivity };
+    });
+  } catch (e) {
+    mapBranchConflict(e);
+  }
 }
 
 /**
- * Update a branch's details (name, address, phone, active flag).
- * Body: { id, name?, address?, phone?, isActive? }. At least one field.
+ * Update a branch's details. Body: { id, name?, address?, phone?, isActive?,
+ * code?, primaryActivityId?, activityIds?, allowedCurrencies?, managerUserId? }.
  */
 const updateBranchBody = z.object({
   id: z.string().uuid(),
-  name: z.string().min(1).max(120).optional(),
+  name: z.string().trim().min(1).max(120).optional(),
   address: z.string().max(500).nullable().optional(),
   phone: z.string().max(32).nullable().optional(),
   isActive: z.boolean().optional(),
+  code: branchCode.nullable().optional(),
+  primaryActivityId: z.string().uuid().nullable().optional(),
+  activityIds: z.array(z.string().uuid()).max(10).optional(),
+  allowedCurrencies: currencyList.optional(),
+  managerUserId: z.string().min(1).max(100).nullable().optional(),
 });
 
 export async function updateBranch(headers: Headers, raw: unknown) {
   const body = updateBranchBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
 
-  const changed = await withTenantDb(orgId, async (db) => {
-    await authorize(db, { userId, permission: "branches.manage" });
-    // The branch must belong to THIS org (RLS-scoped: foreign id → no row).
-    const rows = await db
-      .select({ id: branches.id })
-      .from(branches)
-      .where(eq(branches.id, body.id));
-    if (rows.length === 0) {
-      throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
-    }
-    const fields: Record<string, unknown> = {};
-    if (body.name !== undefined) fields.name = body.name;
-    if (body.address !== undefined) fields.address = body.address;
-    if (body.phone !== undefined) fields.phone = body.phone;
-    if (body.isActive !== undefined) fields.isActive = body.isActive;
-    const result = await db
-      .update(branches)
-      .set(fields)
-      .where(eq(branches.id, body.id))
-      .returning({ id: branches.id });
-    return result[0]?.id ?? null;
-  });
-
-  if (!changed) {
-    throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
+  try {
+    await withTenantDb(orgId, async (db) => {
+      await authorize(db, { userId, permission: "branches.manage" });
+      // The branch must belong to THIS org (RLS-scoped: foreign id → no row).
+      const [current] = await db
+        .select({ id: branches.id, name: branches.name, primaryActivityId: branches.primaryActivityId })
+        .from(branches)
+        .where(eq(branches.id, body.id));
+      if (!current) {
+        throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
+      }
+      const fields: Partial<typeof branches.$inferInsert> = { updatedAt: new Date() };
+      if (body.name !== undefined) fields.name = body.name;
+      if (body.address !== undefined) fields.address = body.address;
+      if (body.phone !== undefined) fields.phone = body.phone;
+      if (body.isActive !== undefined) fields.isActive = body.isActive;
+      if (body.code !== undefined) fields.code = body.code ? body.code.toUpperCase() : null;
+      if (body.allowedCurrencies !== undefined) fields.allowedCurrencies = body.allowedCurrencies;
+      if (body.primaryActivityId !== undefined) {
+        if (body.primaryActivityId) await assertActivities(db, [body.primaryActivityId]);
+        fields.primaryActivityId = body.primaryActivityId;
+      }
+      if (body.managerUserId !== undefined) {
+        if (body.managerUserId) await assertMemberUser(db, body.managerUserId);
+        fields.managerUserId = body.managerUserId;
+      }
+      await db.update(branches).set(fields).where(eq(branches.id, body.id));
+      if (body.activityIds !== undefined || body.primaryActivityId !== undefined) {
+        const primary = body.primaryActivityId !== undefined ? body.primaryActivityId : current.primaryActivityId;
+        let others = body.activityIds;
+        if (others === undefined) {
+          const rows = await db.select({ a: branchActivities.activityId }).from(branchActivities).where(eq(branchActivities.branchId, body.id));
+          others = rows.map((r) => r.a);
+        }
+        await assertActivities(db, others);
+        await syncBranchActivities(db, orgId, body.id, [...(primary ? [primary] : []), ...others]);
+      }
+      if (body.managerUserId) {
+        await ensureManagerAssignment(db, orgId, body.id, body.name ?? current.name, body.managerUserId, userId);
+      }
+      await db.insert(activityLog).values({ orgId, actorId: userId, action: "Succursale modifiée", detail: { branchId: body.id, fields: Object.keys(body).filter((k) => k !== "id") } });
+    });
+  } catch (e) {
+    mapBranchConflict(e);
   }
   return { ok: true };
 }
 
 /**
- * Delete a branch (shop) permanently.
+ * Delete a branch (shop) — ONLY when it has no history.
  *
- * Sales, cash registers and branch-access rows cascade automatically. Two
- * foreign keys do NOT cascade, so we clear them first to make the delete
- * atomic and never fail halfway: cash sessions are dropped (a closed shop has
- * no open sessions) and customers lose their branch link (kept, branchless).
+ * 0024: a branch that already sold, moved stock, opened a cash session or
+ * shipped a transfer is NEVER deleted (sales would cascade away): the Owner
+ * deactivates it instead (409 BRANCH_HAS_HISTORY). An empty branch (created
+ * by mistake) is still deleted cleanly.
  */
 const deleteBranchBody = z.object({ id: z.string().uuid() });
 
@@ -175,53 +342,67 @@ export async function deleteBranch(headers: Headers, raw: unknown) {
     if (rows.length === 0) {
       throw new ApiError(404, "NOT_FOUND", "Succursale introuvable.");
     }
-    await db.delete(cashSessions).where(eq(cashSessions.branchId, body.id));
+    const { rows: hist } = await db.execute(sql`
+      select
+        exists(select 1 from sales where branch_id = ${body.id}::uuid) as s,
+        exists(select 1 from stock_movements where branch_id = ${body.id}::uuid) as m,
+        exists(select 1 from cash_sessions where branch_id = ${body.id}::uuid) as c,
+        exists(select 1 from stock_transfers where from_branch_id = ${body.id}::uuid or to_branch_id = ${body.id}::uuid) as t
+    `);
+    const h = (hist as Array<{ s: boolean; m: boolean; c: boolean; t: boolean }>)[0];
+    if (h && (h.s || h.m || h.c || h.t)) {
+      throw new ApiError(
+        409,
+        "BRANCH_HAS_HISTORY",
+        "Cette succursale a déjà des ventes, du stock ou une caisse : on ne la supprime pas, on la désactive (bouton « Désactiver »). Rien ne sera perdu.",
+      );
+    }
     await db
       .update(customers)
       .set({ branchId: null })
       .where(eq(customers.branchId, body.id));
     await db.delete(branches).where(eq(branches.id, body.id));
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Succursale supprimée (vide)", detail: { branchId: body.id } });
   });
 
   return { ok: true };
 }
 
 /**
- * Grant a USER (already a member) access to a BRANCH. The org-level role
- * lives in `member`; this table only answers "may this person work here?".
+ * Grant a USER (already a member) access to a BRANCH = create his assignment.
+ * Pre-0024 body { branchId, userId } still works (role = his main role).
+ * 0024: optional { role, jobTitle } — the full editor is branch-staff.ts.
  */
 const grantBody = z.object({
   branchId: z.string().uuid(),
   userId: z.string().min(1),
+  role: z.enum(ROLES.filter((r) => r !== "owner") as [Role, ...Role[]]).optional(),
+  jobTitle: z.string().trim().max(60).optional(),
 });
 
 export async function grantBranchAccess(headers: Headers, raw: unknown) {
   const body = grantBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
 
-  // The branch and the target user must both belong to THIS organization
-  // (RLS-scoped: foreign ids simply yield no rows → 400, no leak).
-  const checked = await withTenantDb(orgId, async (db) => {
+  return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "branches.manage" });
-    const branchRows = await db
-      .select({ id: branches.id })
+    // The branch and the target user must both belong to THIS organization
+    // (RLS-scoped: foreign ids simply yield no rows → 400, no leak).
+    const [branch] = await db
+      .select({ id: branches.id, name: branches.name })
       .from(branches)
       .where(eq(branches.id, body.branchId));
+    if (!branch) {
+      throw new ApiError(400, "INVALID_BRANCH", "Succursale introuvable");
+    }
     const memberRows = await db
       .select({ id: members.id })
       .from(members)
       .where(eq(members.userId, body.userId));
-    return { branchOk: branchRows.length > 0, memberOk: memberRows.length > 0 };
-  });
-  if (!checked.branchOk) {
-    throw new ApiError(400, "INVALID_BRANCH", "Succursale introuvable");
-  }
-  if (!checked.memberOk) {
-    throw new ApiError(400, "NOT_A_MEMBER", "Cet utilisateur n’est pas membre de l’organisation");
-  }
-
-  await withTenantDb(orgId, (db) =>
-    db
+    if (memberRows.length === 0) {
+      throw new ApiError(400, "NOT_A_MEMBER", "Cet utilisateur n’est pas membre de l’organisation");
+    }
+    const inserted = await db
       .insert(branchAccess)
       .values({
         id: uuidv7(),
@@ -229,10 +410,17 @@ export async function grantBranchAccess(headers: Headers, raw: unknown) {
         branchId: body.branchId,
         userId: body.userId,
         grantedBy: userId,
+        role: body.role ?? null,
+        jobTitle: body.jobTitle || null,
+        updatedBy: userId,
       })
-      .onConflictDoNothing(),
-  );
-  return { ok: true };
+      .onConflictDoNothing()
+      .returning({ id: branchAccess.id });
+    if (inserted.length > 0) {
+      await writeAssignmentHistory(db, { orgId, branchId: body.branchId, branchName: branch.name, userId: body.userId, action: "assigned", role: body.role ?? null, jobTitle: body.jobTitle ?? null, actorId: userId });
+    }
+    return { ok: true };
+  });
 }
 
 // ---------------------------------------------------------------------------

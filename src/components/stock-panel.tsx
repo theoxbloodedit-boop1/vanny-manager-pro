@@ -30,14 +30,33 @@ import {
   Select,
   Spinner,
 } from "@/components/ui";
-import { getJson, postJson } from "@/lib/http-client";
+import { getJson, patchJson, postJson } from "@/lib/http-client";
 import { userFacingError } from "@/lib/user-facing-error";
 import { formatQty, toMilli } from "@/lib/catalog-units";
 
 interface Branch {
   id: string;
   name: string;
+  isActive?: boolean;
 }
+interface TransferRow {
+  id: string;
+  reference: string;
+  status: "in_transit" | "received" | "cancelled";
+  fromBranchId: string;
+  fromBranchName: string;
+  toBranchId: string;
+  toBranchName: string;
+  shippedAt: string;
+  receivedAt: string | null;
+  cancelledAt: string | null;
+  items: { productId: string; name: string; qty: number }[];
+}
+const TRANSFER_STATUS: Record<TransferRow["status"], { label: string; tone: "warning" | "success" | "neutral" }> = {
+  in_transit: { label: "En route", tone: "warning" },
+  received: { label: "Reçu", tone: "success" },
+  cancelled: { label: "Annulé", tone: "neutral" },
+};
 interface Product {
   id: string;
   name: string;
@@ -124,6 +143,10 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
     queryKey: ["stock-movements"],
     queryFn: () => getJson<Movement[]>("/api/stock/movements?limit=30"),
   });
+  const transfers = useQuery({
+    queryKey: ["stock-transfers"],
+    queryFn: () => getJson<TransferRow[]>("/api/stock/transfers"),
+  });
   const batches = useQuery({
     queryKey: ["catalog-batches"],
     queryFn: () => getJson<BatchLite[]>("/api/catalog/batches"),
@@ -134,6 +157,8 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
     qc.invalidateQueries({ queryKey: ["stock-positions"] });
     qc.invalidateQueries({ queryKey: ["stock-movements"] });
     qc.invalidateQueries({ queryKey: ["catalog-batches"] });
+    qc.invalidateQueries({ queryKey: ["stock-transfers"] });
+    qc.invalidateQueries({ queryKey: ["command-center"] });
   }
 
   const [busy, setBusy] = useState<string | undefined>();
@@ -155,6 +180,9 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
   const [tProduct, setTProduct] = useState("");
   const [tQty, setTQty] = useState("");
   const [tVariant, setTVariant] = useState("");
+  // One key per transfer form: a double tap or a retry never ships twice.
+  const [tKey, setTKey] = useState(() => `trf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  const activeBranches = (branches.data ?? []).filter((b) => b.isActive !== false);
 
   async function run(key: string, fn: () => Promise<unknown>) {
     setBusy(key);
@@ -207,12 +235,16 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
       if (toMilli(tQty) === null) throw new Error("Quantité invalide (3 décimales max).");
       const product = stockProducts.find((p) => p.id === tProduct);
       if (product?.itemType === "variant" && !tVariant) throw new Error("Choisissez la taille / couleur à transférer.");
-      await postJson("/api/stock/transfer", {
+      // 0024 — step 1: the goods LEAVE the origin ("en route"); the
+      // destination confirms with « Reçu » (step 2).
+      await postJson("/api/stock/transfers", {
         fromBranchId: tFrom,
         toBranchId: tTo,
         items: [{ productId: tProduct, qty: tQty.trim(), ...(tVariant ? { variantId: tVariant } : {}) }],
+        idempotencyKey: tKey,
       });
       setTQty("");
+      setTKey(`trf-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     });
   }
 
@@ -295,7 +327,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                 <Field label="Succursale">
                   <Select value={mBranch} onChange={(e) => setMBranch(e.target.value)}>
                     <option value="">— choisir —</option>
-                    {(branches.data ?? []).map((b) => (
+                    {activeBranches.map((b) => (
                       <option key={b.id} value={b.id}>{b.name}</option>
                     ))}
                   </Select>
@@ -366,7 +398,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                 <Field label="Depuis">
                   <Select value={tFrom} onChange={(e) => setTFrom(e.target.value)}>
                     <option value="">— choisir —</option>
-                    {(branches.data ?? []).map((b) => (
+                    {activeBranches.map((b) => (
                       <option key={b.id} value={b.id}>{b.name}</option>
                     ))}
                   </Select>
@@ -374,7 +406,7 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
                 <Field label="Vers">
                   <Select value={tTo} onChange={(e) => setTTo(e.target.value)}>
                     <option value="">— choisir —</option>
-                    {(branches.data ?? []).map((b) => (
+                    {activeBranches.map((b) => (
                       <option key={b.id} value={b.id}>{b.name}</option>
                     ))}
                   </Select>
@@ -404,11 +436,48 @@ export function StockPanel({ canEdit }: { canEdit: boolean }) {
               <div className="flex items-center justify-between gap-3">
                 <ApiErrorText error={busy === "transfer" ? undefined : error} />
                 <Button variant="outline" onClick={transfer} disabled={busy === "transfer"}>
-                  {busy === "transfer" ? <Spinner /> : "Transférer"}
+                  {busy === "transfer" ? <Spinner /> : "Envoyer"}
                 </Button>
               </div>
+              <p className="text-xs text-muted-foreground">
+                ① « Envoyer » : le stock quitte la succursale de départ (en route). ② À l’arrivée, la succursale qui reçoit touche « Reçu » : le stock y entre.
+              </p>
             </section>
           </>
+        )}
+
+        {/* 0024 — Transfers with their status (en route → reçu / annulé) */}
+        {(transfers.data?.length ?? 0) > 0 && (
+          <section>
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-bold">
+              <ArrowLeftRight className="size-4 text-muted-foreground" /> Transferts
+            </h3>
+            <ul className="space-y-2">
+              {transfers.data!.slice(0, 15).map((t) => (
+                <li key={t.id} className={`rounded-control border p-3 text-sm ${t.status === "in_transit" ? "border-warning/50 bg-surface-raised" : "border-border bg-surface"}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold">
+                      {t.fromBranchName} → {t.toBranchName}
+                    </p>
+                    <Badge tone={TRANSFER_STATUS[t.status].tone}>{TRANSFER_STATUS[t.status].label}</Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t.reference} · {new Date(t.shippedAt).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })} · {t.items.map((i) => `${i.name} × ${i.qty}`).join(", ")}
+                  </p>
+                  {t.status === "in_transit" && canEdit && (
+                    <div className="mt-2 flex gap-2">
+                      <Button className="h-10 flex-1 text-xs" disabled={busy === `rcv-${t.id}`} onClick={() => run(`rcv-${t.id}`, () => patchJson("/api/stock/transfers", { id: t.id, action: "receive" }))}>
+                        {busy === `rcv-${t.id}` ? <Spinner /> : "✓ Reçu"}
+                      </Button>
+                      <Button variant="ghost" className="h-10 text-xs" disabled={busy === `cnl-${t.id}`} onClick={() => { if (window.confirm("Annuler ce transfert ? Le stock revient à la succursale de départ.")) void run(`cnl-${t.id}`, () => patchJson("/api/stock/transfers", { id: t.id, action: "cancel" })); }}>
+                        Annuler
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
 
         {/* History — read-only by design (ADR-0004) */}

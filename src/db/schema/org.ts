@@ -10,6 +10,7 @@ import {
   bigint,
   jsonb,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { businessSectorEnum, currencyEnum } from "./enums";
 import { tenantIsolationPolicy } from "./rls";
 
@@ -93,6 +94,15 @@ export const branches = pgTable(
     phone: text("phone"),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // 0024 — multi-succursales.
+    /** Short unique code per org (case-insensitive), e.g. "BAR-01". */
+    code: text("code"),
+    /** Main trade of the branch (FK activities, ON DELETE SET NULL — migration 0024). */
+    primaryActivityId: uuid("primary_activity_id"),
+    allowedCurrencies: text("allowed_currencies").array().notNull().default(sql`'{USD,CDF}'::text[]`),
+    /** Responsible person (user id); also gets a "manager" assignment. */
+    managerUserId: text("manager_user_id"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index("branches_org_idx").on(t.orgId),
@@ -126,6 +136,17 @@ export const branchAccess = pgTable(
     userId: text("user_id").notNull(),
     grantedBy: text("granted_by"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // 0024 — the access row IS the staff assignment for this branch.
+    /** Role IN THIS BRANCH. NULL = inherits the member's main role (pre-0024 rows). */
+    role: text("role"),
+    /** Free-text job title ("Responsable bar", "Caissière du soir"…). */
+    jobTitle: text("job_title"),
+    permissionGrants: text("permission_grants").array().notNull().default(sql`'{}'::text[]`),
+    permissionDenies: text("permission_denies").array().notNull().default(sql`'{}'::text[]`),
+    /** active | suspended — suspended blocks THIS branch only, immediately. */
+    status: text("status").notNull().default("active"),
+    updatedBy: text("updated_by"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex("branch_access_branch_user_uq").on(t.branchId, t.userId),

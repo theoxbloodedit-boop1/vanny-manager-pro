@@ -24,7 +24,6 @@ export async function settleReceivable(headers: Headers, saleId: string, raw: un
   const { userId, orgId } = await requireActiveOrg(headers);
 
   return withTenantDb(orgId, async (db, client) => {
-    await authorize(db, { userId, permission: "sales.credit" });
     const [member] = await db.select({ id: members.id }).from(members)
       .where(and(eq(members.userId, userId), eq(members.organizationId, orgId))).limit(1);
     if (!member) throw new ApiError(403, "FORBIDDEN", "Membre introuvable.");
@@ -37,6 +36,8 @@ export async function settleReceivable(headers: Headers, saleId: string, raw: un
        FROM sales WHERE id = $1 AND org_id = $2 FOR UPDATE`, [saleId, orgId]);
     const sale = locked.rows[0];
     if (!sale) throw new ApiError(404, "NOT_FOUND", "Vente introuvable.");
+    // 0024 — collecting a debt is done by someone allowed in THAT branch.
+    await authorize(db, { userId, permission: "sales.credit", branchId: sale.branch_id });
 
     const existing = await db.select({ id: receivablePayments.id, saleId: receivablePayments.saleId,
       amountMinor: receivablePayments.amountMinor, paymentMethod: receivablePayments.paymentMethod })
