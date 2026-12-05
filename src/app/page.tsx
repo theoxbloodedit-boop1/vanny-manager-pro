@@ -175,12 +175,16 @@ const TESTIMONIALS = [
   },
 ] as const;
 
-/** Chiffres de confiance — éléments qui font vendre et rassurent. */
+/**
+ * Chiffres de confiance — uniquement des faits vérifiables (pas de nombre de
+ * clients ni de note inventés : interdit par la loi sur la publicité et
+ * mauvais pour la confiance). À remplacer par les vrais chiffres plus tard.
+ */
 const STATS = [
-  { value: "1 200+", label: "Entrepreneurs actifs" },
-  { value: "4,9/5", label: "Satisfaction moyenne" },
+  { value: "15 jours", label: "D’essai gratuit" },
+  { value: "5 $", label: "Par mois, pour commencer" },
   { value: "2 min", label: "Pour être opérationnel" },
-  { value: "100%", label: "Espaces isolés (RLS)" },
+  { value: "100%", label: "Données séparées par entreprise" },
 ] as const;
 
 function Mockup() {
