@@ -140,9 +140,10 @@ export function ActivitiesManager({ canEdit }: { canEdit: boolean }) {
   return (
     <Card
       title="Activités de l'entreprise"
-      subtitle="Un seul compte, un seul CRM, plusieurs métiers : chaque activité a ses catégories et ses fiches."
+      subtitle="Ce que vous vendez : vêtements, boissons, médicaments, coiffure… Chaque activité a ses propres fiches."
       icon={Layers}
     >
+      <ActivityVsBranchHint />
       {activities.isLoading ? (
         <div className="flex justify-center py-4"><Spinner /></div>
       ) : (
@@ -197,6 +198,33 @@ export function ActivitiesManager({ canEdit }: { canEdit: boolean }) {
         </div>
       )}
     </Card>
+  );
+}
+
+/** Plain-words difference between an ACTIVITY (what you sell) and a BRANCH (where you sell). */
+function ActivityVsBranchHint() {
+  return (
+    <details className="group mb-3 rounded-card border border-info/30 bg-info-soft/60 p-3 text-sm">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-semibold text-info">
+        <span>Activité ou succursale : quelle différence ?</span>
+        <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
+      </summary>
+      <div className="mt-2 grid gap-2 sm:grid-cols-2">
+        <p className="rounded-control bg-background p-2.5">
+          <b>Activité = CE QUE vous vendez.</b><br />
+          Ex. « VANNY VIP » (habillement), « Bar », « Pharmacie ». Elle décide des champs de la fiche
+          (tailles et couleurs pour les habits, lots et péremption pour les médicaments…).
+        </p>
+        <p className="rounded-control bg-background p-2.5">
+          <b>Succursale = OÙ vous vendez.</b><br />
+          Ex. « GRADI FASHION » (votre boutique). Chaque succursale a son stock, sa caisse et ses vendeurs.
+          Elle se gère dans <b>Succursales</b>.
+        </p>
+      </div>
+      <p className="mt-2 text-xs text-muted-foreground">
+        Une même activité peut être vendue dans plusieurs succursales, et une succursale peut vendre plusieurs activités.
+      </p>
+    </details>
   );
 }
 
@@ -289,7 +317,10 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
   const [barcode, setBarcode] = useState("");
   const [threshold, setThreshold] = useState("");
   const [packagings, setPackagings] = useState<PackagingDraft[]>([]);
+  /** "" = automatic (the only branch if there is just one), "none" = stock later. */
   const [stockBranch, setStockBranch] = useState("");
+  const onlyBranchId = branches.data?.length === 1 ? branches.data[0]!.id : "";
+  const effectiveStockBranch = stockBranch === "none" ? "" : stockBranch || onlyBranchId;
   const [stockQty, setStockQty] = useState("");
   const [stockInPackaging, setStockInPackaging] = useState("");
   const [lotNumber, setLotNumber] = useState("");
@@ -346,41 +377,61 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
     setError("");
   }
 
+  /** Typed values: "jaune" or several at once "39, 40 ; 41". */
+  function splitValues(raw: string): string[] {
+    return raw.split(/[,;]+/).map((x) => x.trim()).filter((x) => x.length > 0).map((x) => x.slice(0, 40));
+  }
+  function mergeAxes(base: Record<string, string[]>, axisId: string, values: string[]): Record<string, string[]> {
+    const cur = base[axisId] ?? [];
+    const add = values.filter((v) => !cur.some((c) => c.toLowerCase() === v.toLowerCase()));
+    return add.length ? { ...base, [axisId]: [...cur, ...add] } : base;
+  }
   function addAxisValue(axisId: string, raw?: string) {
-    const v = (raw ?? axisInput[axisId] ?? "").trim();
-    if (!v) return;
-    setAxes((prev) => {
-      const cur = prev[axisId] ?? [];
-      return cur.includes(v) ? prev : { ...prev, [axisId]: [...cur, v] };
-    });
-    setAxisInput((prev) => ({ ...prev, [axisId]: "" }));
+    const values = splitValues(raw ?? axisInput[axisId] ?? "");
+    if (values.length === 0) return;
+    setAxes((prev) => mergeAxes(prev, axisId, values));
+    if (raw === undefined) setAxisInput((prev) => ({ ...prev, [axisId]: "" }));
+  }
+  /** A value typed but not yet added (no Enter on the phone) is never lost: it is added on "Suivant". */
+  function flushPendingAxes(): Record<string, string[]> {
+    let merged = axes;
+    for (const [axisId, raw] of Object.entries(axisInput)) merged = mergeAxes(merged, axisId, splitValues(raw));
+    if (merged !== axes) setAxes(merged);
+    if (Object.values(axisInput).some((v) => v.trim())) setAxisInput({});
+    return merged;
   }
   function removeAxisValue(axisId: string, v: string) {
     setAxes((prev) => ({ ...prev, [axisId]: (prev[axisId] ?? []).filter((x) => x !== v) }));
   }
 
   /** Client-side guard per step (the server re-validates everything). */
-  function stepError(s: number): string {
+  function stepError(s: number, comboCount = combos.length): string {
     if (s === 0 && !activity) return "Choisissez une activité.";
     if (s === 2 && !itemType) return "Choisissez le type d'article.";
     if (s === 3) {
       if (!name.trim()) return "Le nom est obligatoire.";
       const missing = fields.find((f) => f.requiredFor?.includes(itemType as CatalogItemType) && (attrs[f.id] === undefined || attrs[f.id] === ""));
       if (missing) return `« ${missing.label} » est obligatoire.`;
-      if (itemType === "variant" && combos.length === 0) return "Ajoutez au moins une taille, pointure ou couleur.";
+      if (itemType === "variant" && comboCount === 0) return "Ajoutez au moins une taille, pointure ou couleur.";
       if (itemType === "recipe" && recipe.some((r) => !r.productId || !(Number(r.qty) > 0))) return "Complétez chaque ingrédient (article + quantité).";
     }
     if (s === 4) {
       if (!priceUsd.trim() && !priceCdf.trim()) return "Indiquez au moins un prix de vente (USD ou CDF).";
       if (itemType === "batch" && stockQty.trim() && (!lotNumber.trim() || !expiresOn)) return "Lot et date de péremption obligatoires pour le stock initial.";
-      if (stockQty.trim() && !stockBranch) return "Choisissez la succursale du stock initial.";
+      if (stockQty.trim() && !effectiveStockBranch) return "Choisissez la succursale (boutique) où ranger ce stock initial.";
+      if (itemType === "variant") {
+        const qs = Object.entries(variantQty).filter(([k, q]) => q.trim() && combos.some((c) => comboKey(c) === k)).map(([, q]) => q.trim());
+        if (qs.some((q) => !/^\d+$/.test(q))) return "Quantité invalide : écrivez un nombre entier (ex. 6).";
+        if (qs.some((q) => Number(q) > 0) && !effectiveStockBranch) return "Choisissez la succursale (boutique) où ranger ces quantités, sinon elles seraient perdues.";
+      }
       if (stockQty.trim() && toMilli(stockQty) === null) return "Quantité initiale invalide (3 décimales max).";
     }
     return "";
   }
 
   function next() {
-    const err = stepError(step);
+    const pendingAxes = step === 3 && itemType === "variant" ? flushPendingAxes() : axes;
+    const err = stepError(step, variantMatrix(pendingAxes).length);
     if (err) {
       setError(err);
       return;
@@ -456,11 +507,11 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
         const q = variantQty[comboKey(c)]?.trim();
         return { attributes: c, ...(q ? { initialQty: Number(q) } : {}) };
       });
-      if (stockBranch) payload.initialStock = { branchId: stockBranch };
-    } else if (isStocked && stockQty.trim() && stockBranch) {
+      if (effectiveStockBranch) payload.initialStock = { branchId: effectiveStockBranch };
+    } else if (isStocked && stockQty.trim() && effectiveStockBranch) {
       const idx = stockInPackaging === "" ? undefined : Number(stockInPackaging);
       payload.initialStock = {
-        branchId: stockBranch,
+        branchId: effectiveStockBranch,
         qty: stockQty.trim(),
         ...(idx !== undefined ? { packagingIndex: idx } : {}),
         ...(itemType === "batch" ? { lot: { lotNumber: lotNumber.trim(), expiresOn } } : {}),
@@ -634,34 +685,68 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
             {itemType === "variant" && (
               <div className="space-y-3 rounded-card border border-border p-3">
                 <p className="text-sm font-bold">Tailles, pointures, couleurs</p>
-                {tpl.variantAxes.map((axis) => (
-                  <div key={axis.id} className="space-y-1.5">
-                    <p className="text-xs font-semibold text-muted-foreground">{axis.label}</p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {axis.suggestions.map((s) => {
-                        const on = (axes[axis.id] ?? []).includes(s);
-                        return (
-                          <button
-                            key={s}
-                            type="button"
-                            onClick={() => (on ? removeAxisValue(axis.id, s) : addAxisValue(axis.id, s))}
-                            className={`rounded-full border px-2.5 py-1 text-xs font-semibold ${on ? "border-primary bg-primary text-white" : "border-border"}`}
-                          >
-                            {s}
+                <p className="text-xs text-muted-foreground">
+                  Touchez une valeur pour la choisir (elle devient bleue ✓). Une valeur absente ? Écrivez-la puis touchez <b>+</b>.
+                </p>
+                {tpl.variantAxes.map((axis) => {
+                  const chosen = axes[axis.id] ?? [];
+                  const custom = chosen.filter((v) => !axis.suggestions.includes(v));
+                  const pending = (axisInput[axis.id] ?? "").trim();
+                  return (
+                    <div key={axis.id} className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-muted-foreground">
+                          {axis.label} {chosen.length > 0 && <span className="text-primary">· {chosen.length} choisie(s)</span>}
+                        </p>
+                        {chosen.length > 0 && (
+                          <button type="button" onClick={() => setAxes((p) => ({ ...p, [axis.id]: [] }))} className="text-xs font-semibold text-muted-foreground underline-offset-2 hover:underline">
+                            Tout retirer
                           </button>
-                        );
-                      })}
-                      <input
-                        value={axisInput[axis.id] ?? ""}
-                        onChange={(e) => setAxisInput((p) => ({ ...p, [axis.id]: e.target.value }))}
-                        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addAxisValue(axis.id); } }}
-                        placeholder="+ autre"
-                        className="w-20 rounded-full border border-dashed border-border bg-transparent px-2.5 py-1 text-xs"
-                        maxLength={40}
-                      />
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {[...axis.suggestions, ...custom].map((s) => {
+                          const on = chosen.includes(s);
+                          return (
+                            <button
+                              key={s}
+                              type="button"
+                              aria-pressed={on}
+                              onClick={() => (on ? removeAxisValue(axis.id, s) : addAxisValue(axis.id, s))}
+                              className={`inline-flex min-h-9 items-center gap-1 rounded-full border px-3 py-1.5 text-sm font-semibold transition active:scale-95 ${on ? "border-primary bg-primary text-white shadow-sm" : "border-border bg-background hover:border-primary/50"}`}
+                            >
+                              {on && <Check className="size-3.5" />}
+                              {s}
+                            </button>
+                          );
+                        })}
+                        <span className="inline-flex items-center gap-1 rounded-full border border-dashed border-primary/50 bg-background py-0.5 pl-3 pr-0.5 focus-within:border-solid focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/25">
+                          <input
+                            value={axisInput[axis.id] ?? ""}
+                            onChange={(e) => setAxisInput((p) => ({ ...p, [axis.id]: e.target.value }))}
+                            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addAxisValue(axis.id); } }}
+                            onBlur={() => addAxisValue(axis.id)}
+                            enterKeyHint="done"
+                            placeholder={`Autre ${axis.label.toLowerCase()}…`}
+                            aria-label={`Ajouter une autre valeur : ${axis.label}`}
+                            className="w-28 bg-transparent py-1 text-sm outline-none focus-visible:outline-none"
+                            maxLength={80}
+                          />
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => addAxisValue(axis.id)}
+                            disabled={!pending}
+                            aria-label={`Ajouter ${pending || "la valeur"}`}
+                            className="inline-flex size-8 items-center justify-center rounded-full bg-primary text-white transition active:scale-90 disabled:opacity-35"
+                          >
+                            <Plus className="size-4" />
+                          </button>
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {combos.length > 0 && (
                   <p className="text-xs text-muted-foreground">
                     <Sparkles className="mr-1 inline size-3" />
@@ -802,8 +887,8 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
               <div className="space-y-3 rounded-card border border-border p-3">
                 <p className="text-sm font-bold">Stock initial (facultatif)</p>
                 <Field label="Succursale">
-                  <Select value={stockBranch} onChange={(e) => setStockBranch(e.target.value)}>
-                    <option value="">— aucune (stock plus tard) —</option>
+                  <Select value={effectiveStockBranch || "none"} onChange={(e) => setStockBranch(e.target.value)}>
+                    <option value="none">— aucune (stock plus tard) —</option>
                     {(branches.data ?? []).map((b) => (
                       <option key={b.id} value={b.id}>{b.name}</option>
                     ))}
@@ -864,7 +949,7 @@ export function CatalogWizard({ onCreated }: { onCreated?: () => void }) {
             <div><dt className="text-xs text-muted-foreground">Prix</dt><dd className="font-semibold">{[priceCdf && `${priceCdf} CDF`, priceUsd && `${priceUsd} USD`].filter(Boolean).join(" · ")}{itemType !== "service" && unitPreset ? ` / ${unitPreset.unit}` : ""}</dd></div>
             {itemType === "variant" && <div><dt className="text-xs text-muted-foreground">Variantes</dt><dd className="font-semibold">{combos.length}</dd></div>}
             {packagings.length > 0 && <div><dt className="text-xs text-muted-foreground">Conditionnements</dt><dd className="font-semibold">{packagings.map((k) => `1 ${k.label} = ${k.contains} ${unitPreset?.unit ?? ""}`).join(" · ")}</dd></div>}
-            {isStocked && stockBranch && <div><dt className="text-xs text-muted-foreground">Stock initial</dt><dd className="font-semibold">{(branches.data ?? []).find((b) => b.id === stockBranch)?.name}{stockQty ? ` · ${stockQty} ${stockInPackaging !== "" ? packagings[Number(stockInPackaging)]?.label : unitPreset?.unit ?? ""}` : ""}{lotNumber ? ` · lot ${lotNumber}` : ""}</dd></div>}
+            {isStocked && effectiveStockBranch && <div><dt className="text-xs text-muted-foreground">Stock initial</dt><dd className="font-semibold">{(branches.data ?? []).find((b) => b.id === effectiveStockBranch)?.name}{stockQty ? ` · ${stockQty} ${stockInPackaging !== "" ? packagings[Number(stockInPackaging)]?.label : unitPreset?.unit ?? ""}` : ""}{lotNumber ? ` · lot ${lotNumber}` : ""}</dd></div>}
             {itemType === "recipe" && <div><dt className="text-xs text-muted-foreground">Recette</dt><dd className="font-semibold">{recipe.length} ingrédient(s) · {consume ? "déduits à la vente" : "non déduits"}</dd></div>}
           </dl>
         )}

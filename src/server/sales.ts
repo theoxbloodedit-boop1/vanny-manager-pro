@@ -1,6 +1,7 @@
 import { eq, and, gte, sql, desc, inArray, type SQL } from "drizzle-orm";
 import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
+import { getAuthDb } from "../auth/db";
 import { members, users } from "../db/schema/auth";
 import { cashSessions } from "../db/schema/cash";
 import { branches, branchAccess, organizations } from "../db/schema/org";
@@ -254,17 +255,27 @@ export async function createSale(headers: Headers, raw: unknown) {
     }
 
     // Resolve the seller (member id + display name) for the receipt.
+    // The member row is tenant data; the display name lives on the platform
+    // `user` table, which the tenant role must NOT read (production least
+    // privilege — role vanny_tenant_app). It is read through the auth role.
     const sellerRows = await db
-      .select({ id: members.id, name: users.name })
+      .select({ id: members.id })
       .from(members)
-      .innerJoin(users, eq(members.userId, users.id))
       .where(and(eq(members.userId, userId), eq(members.organizationId, orgId)))
       .limit(1);
     if (sellerRows.length === 0) {
       throw new ApiError(403, "FORBIDDEN", "Vendeur non trouvé.");
     }
     const sellerMemberId = sellerRows[0]!.id;
-    const sellerName = sellerRows[0]!.name;
+    const [sellerUser] = await getAuthDb()
+      .select({ name: users.name })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+    if (!sellerUser) {
+      throw new ApiError(403, "FORBIDDEN", "Vendeur non trouvé.");
+    }
+    const sellerName = sellerUser.name;
     let cashSessionId: string | null = null;
     if (body.paymentMethod === "cash") {
       const [openSession] = await db.select({ id: cashSessions.id }).from(cashSessions).where(and(

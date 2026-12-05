@@ -472,6 +472,14 @@ export default function SalesPage() {
     const unusable = p.unusableStock ? ` (dont ${fmtQty(p.unusableStock)} périmé/bloqué)` : "";
     return ` · stock ${fmtQty(q)}${p.unit && p.unit !== "pièce" ? ` ${p.unit}` : ""}${unusable}`;
   };
+  /** Stock connu et nul : on prévient AVANT l'encaissement (le serveur refuserait). */
+  const isOutOfStock = (p: Product): boolean => {
+    if (p.itemType === "service") return false;
+    const variantId = selectedVariants[p.id];
+    const own = p.itemType === "variant" && variantId ? p.variants?.find((v) => v.id === variantId)?.stock : undefined;
+    const q = own ?? p.totalStock;
+    return typeof q === "number" && q <= 0;
+  };
   const needsVariant = (p: Product) => p.itemType === "variant" && !selectedVariants[p.id];
   const visibleProducts = (products.data ?? []).filter((p) => {
     const term = productSearch.trim().toLocaleLowerCase("fr");
@@ -948,8 +956,11 @@ export default function SalesPage() {
       {approvalBlocked && <ApprovalBlockedNotice />}
 
       {lastSaleNotice && (
-        <div className="flex items-start justify-between gap-3 rounded-card border border-success/40 bg-success-soft p-3" role="status">
-          <p className="text-sm font-bold text-success">{lastSaleNotice}</p>
+        <div key={lastSaleNotice} className="animate-fade-up flex items-start justify-between gap-3 rounded-card border border-success/40 bg-success-soft p-3" role="status">
+          <p className="flex items-center gap-2 text-sm font-bold text-success">
+            <span className="animate-pop-in flex size-7 shrink-0 items-center justify-center rounded-full bg-success text-white"><Check className="size-4" aria-hidden /></span>
+            {lastSaleNotice}
+          </p>
           <button type="button" className="text-xs font-semibold text-muted-foreground" onClick={() => setLastSaleNotice("")}>Fermer</button>
         </div>
       )}
@@ -1179,10 +1190,14 @@ export default function SalesPage() {
                           <span className="text-sm font-extrabold tabular-nums text-primary">
                             {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : `pas de prix ${currency}`}
                           </span>
-                          {stock && <span className="truncate text-[0.7rem] text-muted-foreground">{stock}</span>}
+                          {stock && (
+                            <span className={`truncate text-[0.7rem] ${isOutOfStock(p) ? "font-bold text-accent" : "text-muted-foreground"}`}>
+                              {isOutOfStock(p) ? "Épuisé — faites d’abord un achat / entrée de stock" : stock}
+                            </span>
+                          )}
                         </button>
                         {inCart > 0 && (
-                          <span className="absolute right-1.5 top-1.5 flex min-w-6 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-extrabold leading-6 text-white">{fmtQty(inCart)}</span>
+                          <span key={inCart} className="animate-bump pointer-events-none absolute right-1.5 top-1.5 flex min-w-6 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-extrabold leading-6 text-white">{fmtQty(inCart)}</span>
                         )}
                         {p.variants?.length ? (
                           <select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants((v) => ({ ...v, [p.id]: e.target.value }))} className="mx-2 mb-2 h-8 rounded-control border border-border bg-surface-raised px-1 text-xs">

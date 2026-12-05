@@ -142,11 +142,15 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
           </ul>}
       </Card>
       {permissions.includes("sales.credit") ? <Card title="Créances et règlements partiels" subtitle="Chaque versement est enregistré séparément et protégé contre les doublons." icon={Banknote}>
-        <Field label="Succursale">
-          <select className="h-10 w-full rounded-control border border-border bg-surface px-3 text-sm" value={activeBranchId} onChange={(e) => setBranchId(e.target.value)}>
-            {(branchesQuery.data ?? []).map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
-          </select>
-        </Field>
+        {(branchesQuery.data?.length ?? 0) > 1 ? (
+          <Field label="Succursale (boutique)" hint="Choisissez la boutique dont vous voulez voir les crédits clients.">
+            <select className="h-11 w-full rounded-control border border-border bg-surface px-3 text-sm" value={activeBranchId} onChange={(e) => setBranchId(e.target.value)}>
+              {(branchesQuery.data ?? []).map((branch) => <option key={branch.id} value={branch.id}>{branch.name}</option>)}
+            </select>
+          </Field>
+        ) : branchesQuery.data?.[0] ? (
+          <p className="text-sm text-muted-foreground">Boutique : <b className="text-foreground">{branchesQuery.data[0].name}</b></p>
+        ) : null}
         {branchesQuery.isError ? <ApiErrorText error="Impossible de charger les succursales." /> : null}
         {receivablesQuery.isLoading ? <div className="flex justify-center py-6"><Spinner /></div>
           : receivablesQuery.isError ? <div className="mt-3"><ApiErrorText error={receivablesQuery.error instanceof Error ? receivablesQuery.error.message : "Erreur de chargement."} /></div>

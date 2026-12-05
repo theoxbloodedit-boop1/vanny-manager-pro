@@ -28,7 +28,7 @@ export function Button({
   loading?: boolean;
 }) {
   const base =
-    "inline-flex min-h-11 items-center justify-center gap-2 rounded-control px-4 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50";
+    "inline-flex min-h-11 touch-manipulation select-none items-center justify-center gap-2 rounded-control px-4 text-sm font-semibold transition-[color,background-color,border-color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100";
   const variants: Record<ButtonVariant, string> = {
     primary:
       "bg-primary text-white shadow-card hover:bg-primary-hover active:bg-primary-active",
@@ -42,6 +42,7 @@ export function Button({
     <button
       className={`${base} ${variants[variant]} ${className}`}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       {...rest}
     >
       {loading && <Spinner />}

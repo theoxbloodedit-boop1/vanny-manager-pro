@@ -645,7 +645,9 @@ describe("ADR-0014 — append-only audit enforcement (demonstration)", () => {
       } catch (e) {
         upd = (e as Error).message;
       }
-      expect(upd).toMatch(/append-only/);
+      // Refused either by the append-only trigger or — production parity —
+      // because the tenant role has no grant at all on this control table.
+      expect(upd).toMatch(/append-only|permission denied/);
 
       try {
         await app.query(`DELETE FROM manual_approvals WHERE id = $1`, [rowId]);
@@ -653,7 +655,7 @@ describe("ADR-0014 — append-only audit enforcement (demonstration)", () => {
       } catch (e) {
         del = (e as Error).message;
       }
-      expect(del).toMatch(/append-only/);
+      expect(del).toMatch(/append-only|permission denied/);
 
       // The app role cannot drop the trigger (not the table owner, no DDL grant).
       try {
