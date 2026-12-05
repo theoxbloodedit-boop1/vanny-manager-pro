@@ -39,7 +39,8 @@ export type SuiteName =
   | "crm"
   | "access"
   | "catalog"
-  | "team";
+  | "team"
+  | "branches";
 
 const PORTS: Record<string, number> = {
   isolation: 55433,
@@ -58,6 +59,7 @@ const PORTS: Record<string, number> = {
   access: 55446,
   catalog: 55447,
   team: 55448,
+  branches: 55449,
 };
 const DATA_DIRS: Record<string, string> = {
   isolation: "/tmp/vanny-pg-integration",
@@ -76,6 +78,7 @@ const DATA_DIRS: Record<string, string> = {
   access: "/tmp/vanny-pg-access",
   catalog: "/tmp/vanny-pg-catalog",
   team: "/tmp/vanny-pg-team",
+  branches: "/tmp/vanny-pg-branches",
 };
 
 export interface HarnessUrls {

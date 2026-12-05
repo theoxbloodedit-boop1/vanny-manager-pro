@@ -62,7 +62,13 @@ import { signOut } from "@/lib/auth-client";
 interface Branch {
   id: string;
   name: string;
+  /** 0024 — role of the signed-in person in THIS branch (server-computed). */
+  myRoleLabel?: string;
+  myStatus?: "active" | "suspended";
+  isActive?: boolean;
 }
+
+const POS_BRANCH_KEY = "vanny:pos-branch";
 interface Product {
   id: string;
   name: string;
@@ -411,9 +417,30 @@ export default function SalesPage() {
     queryKey: ["branches"],
     queryFn: () => getJson<Branch[]>("/api/branches"),
   });
+  // 0024 — only the branches where this person may sell right now
+  // (active branch, active assignment). The server re-checks on every sale.
+  const usableBranches = (branches.data ?? []).filter((b) => b.isActive !== false && b.myStatus !== "suspended");
   // S1 — a single branch is selected automatically (no useless step).
-  const onlyOneBranch = branches.data?.length === 1;
-  const branchId = pickedBranchId || (onlyOneBranch ? branches.data![0]!.id : "");
+  const onlyOneBranch = usableBranches.length === 1;
+  const pickedIsUsable = usableBranches.some((b) => b.id === pickedBranchId);
+  const branchId = (pickedIsUsable ? pickedBranchId : "") || (onlyOneBranch ? usableBranches[0]!.id : "");
+  const currentBranch = usableBranches.find((b) => b.id === branchId);
+  // Remember the last branch on this phone (never trusted by the server).
+  useEffect(() => {
+    if (pickedBranchId || usableBranches.length < 2) return;
+    const saved = window.localStorage.getItem(POS_BRANCH_KEY);
+    if (saved && usableBranches.some((b) => b.id === saved)) {
+      const t = window.setTimeout(() => setBranchId(saved), 0);
+      return () => window.clearTimeout(t);
+    }
+  }, [pickedBranchId, usableBranches]);
+  const switchBranch = (id: string) => {
+    if (id === branchId) return;
+    setBranchId(id);
+    if (id) window.localStorage.setItem(POS_BRANCH_KEY, id);
+    // Fresh context: stock, prices, customers and history of the NEW branch.
+    void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "branches" && q.queryKey[0] !== "me" });
+  };
   const saleMode: "simple" | "expert" = forcedMode ?? modePref ?? "simple";
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -1040,14 +1067,37 @@ export default function SalesPage() {
       {/* Sélection de succursale (cachée en vente simple quand il n'y en a qu'une) */}
       {!(saleMode === "simple" && onlyOneBranch) && <Reveal delay={0.05}>
         <Card title="Succursale" icon={Store}>
-          <Field label="Point de vente">
-            <Select value={branchId} disabled={cart.length > 0} onChange={(e) => setBranchId(e.target.value)}>
-              <option value="">— choisir —</option>
-              {branches.data?.map((b) => (
-                <option key={b.id} value={b.id}>{b.name}</option>
+          {usableBranches.length <= 4 ? (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Point de vente">
+              {usableBranches.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={branchId === b.id}
+                  disabled={cart.length > 0 && branchId !== b.id}
+                  onClick={() => switchBranch(b.id)}
+                  className={`min-h-14 rounded-control border px-3 py-2 text-left transition-all duration-150 active:scale-[0.97] disabled:opacity-40 ${branchId === b.id ? "border-primary bg-primary-soft ring-2 ring-primary/30" : "border-border bg-surface-raised hover:bg-surface"}`}
+                >
+                  <span className="block text-sm font-bold">{b.name}</span>
+                  {b.myRoleLabel ? <span className="block text-xs text-muted-foreground">Vous êtes : {b.myRoleLabel}</span> : null}
+                </button>
               ))}
-            </Select>
-          </Field>
+            </div>
+          ) : (
+            <Field label="Point de vente">
+              <Select value={branchId} disabled={cart.length > 0} onChange={(e) => switchBranch(e.target.value)}>
+                <option value="">— choisir —</option>
+                {usableBranches.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}{b.myRoleLabel ? ` — ${b.myRoleLabel}` : ""}</option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          {currentBranch?.myRoleLabel && usableBranches.length > 4 ? <p className="mt-2 text-xs font-semibold text-primary">Vous êtes : {currentBranch.myRoleLabel}</p> : null}
+          {branches.data && usableBranches.length === 0 && !branches.isLoading ? (
+            <p className="mt-2 rounded-control bg-accent-soft p-2 text-sm font-semibold text-accent">Aucune succursale ouverte pour vous. Demandez au propriétaire.</p>
+          ) : null}
           {cart.length > 0 && <p className="mt-2 text-xs text-muted-foreground">Terminez ou videz le panier avant de changer de succursale.</p>}
           {branches.isError && <div className="mt-2"><ApiErrorText error="Impossible de charger les succursales." /><Button type="button" variant="outline" className="mt-2" onClick={() => void branches.refetch()}>Réessayer</Button></div>}
         </Card>

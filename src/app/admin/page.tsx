@@ -14,7 +14,6 @@ import {
   Package,
   KeyRound,
   Banknote,
-  Trash2,
   Truck,
   Smartphone,
   ScrollText,
@@ -80,6 +79,7 @@ import {
 import { AnimatePresence, motion } from "framer-motion";
 import { MemberBlockedScreen, TeamBar } from "@/components/team-bar";
 import { NotificationPrefsPanel, PosModePanel, TeamControlsPanel } from "@/components/team-panel";
+import { BranchesManager, CommandCenter, StaffAssignments } from "@/components/branches-manager";
 
 /**
  * ADR-0020 — ADMIN DASHBOARD (redesign).
@@ -204,23 +204,6 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   if (!res.ok) throw new Error(data.message || "Action impossible");
   return data;
 }
-async function patch<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await readBody<T>(res);
-  if (!res.ok) throw new Error(data.message || "Action impossible");
-  return data;
-}
-async function del<T>(path: string): Promise<T> {
-  const res = await fetch(path, { method: "DELETE" });
-  const data = await readBody<T>(res);
-  if (!res.ok) throw new Error(data.message || "Action impossible");
-  return data;
-}
-
 export default function AdminPage() {
   const router = useRouter();
   const qc = useQueryClient();
@@ -290,14 +273,6 @@ export default function AdminPage() {
   } | null>(null);
   const [waRow, setWaRow] = useState<string | null>(null);
   const orgName = me.data?.organization?.name ?? "VANNY";
-  const [branchName, setBranchName] = useState("");
-  const [branchAddress, setBranchAddress] = useState("");
-  const [editBranch, setEditBranch] = useState<{ id: string; name: string; address: string; phone: string } | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editAddress, setEditAddress] = useState("");
-  const [editPhone, setEditPhone] = useState("");
-  const [grantMember, setGrantMember] = useState("");
-  const [grantBranch, setGrantBranch] = useState("");
   const [busy, setBusy] = useState<string>();
   const [errors, setErrors] = useState<Record<string, string>>({});
 
@@ -454,6 +429,7 @@ export default function AdminPage() {
                   {org.businessSector || "—"} · {org.baseCurrency} · espace isolé
                 </p>
               </div>
+              {perms.includes("reports.view") && <CommandCenter onOpenReports={() => setSection("rapports")} />}
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 <Stat label="Membres" value={members.data?.length ?? "—"} icon={Users} />
                 <Stat label="Succursales" value={branches.data?.length ?? "—"} icon={Store} tone="neutral" />
@@ -829,165 +805,13 @@ export default function AdminPage() {
           {section === "branches" && (
             <div className="space-y-5">
               <div>
-                <h1 className="text-lg font-extrabold tracking-tight">Succursales</h1>
+                <h1 className="text-lg font-extrabold tracking-tight">Succursales et personnel</h1>
                 <p className="text-sm text-muted-foreground">
-                  Points de vente et accès par membre.
+                  Votre entreprise → vos succursales (lieux) → qui travaille où, avec quel rôle.
                 </p>
               </div>
-              <Card title="Succursales" subtitle="Une succursale = un lieu de vente (une boutique, un dépôt). Chacune a son stock, sa caisse et ses vendeurs. Ce que vous vendez (habits, boissons…) se règle dans Catalogue → Activités." icon={Store}>
-                <div className="space-y-4">
-                  {(branches.data?.length ?? 0) === 0 && !branches.isLoading ? (
-                    <EmptyState icon={Store} title="Aucune succursale" hint="Ajoutez votre premier point de vente ci-dessous." />
-                  ) : (
-                    <ul className="divide-y divide-border">
-                      {branches.data?.map((b) => (
-                        <li key={b.id} className="flex items-center justify-between gap-3 py-2.5">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-semibold">{b.name}</p>
-                            {b.address ? <p className="truncate text-xs text-muted-foreground">{b.address}</p> : null}
-                            {b.phone ? (
-                              <p className="tabular-nums text-xs text-muted-foreground">{b.phone}</p>
-                            ) : null}
-                          </div>
-                          {canManageBranches && (
-                            <div className="flex shrink-0 items-center gap-2">
-                              <Button
-                                variant="outline"
-                                className="h-8 px-2 text-xs"
-                                onClick={() => {
-                                  setEditBranch({ id: b.id, name: b.name, address: b.address ?? "", phone: b.phone ?? "" });
-                                  setEditName(b.name);
-                                  setEditAddress(b.address ?? "");
-                                  setEditPhone(b.phone ?? "");
-                                  setErrors((e) => ({ ...e, branch: "" }));
-                                }}
-                              >
-                                Modifier
-                              </Button>
-                              <Button
-                                variant="danger"
-                                className="h-8 gap-1.5 px-2 text-xs"
-                                onClick={() => {
-                                  if (
-                                    !window.confirm(
-                                      `Supprimer définitivement la succursale « ${b.name} » ? L'historique des ventes de cette succursale sera également supprimé.`,
-                                    )
-                                  )
-                                    return;
-                                  run(
-                                    "delete-branch",
-                                    () => del(`/api/branches/${b.id}`),
-                                  );
-                                }}
-                              >
-                                <Trash2 className="size-3.5" aria-hidden />
-                                Supprimer
-                              </Button>
-                            </div>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {canManageBranches && <ApiErrorText error={errors["delete-branch"]} />}
-                  {canManageBranches && editBranch && (
-                    <div className="rounded-control border border-primary/30 bg-surface-inset p-3">
-                      <p className="mb-2 text-xs font-bold uppercase tracking-wide text-muted-foreground">
-                        Modifier « {editBranch.name} »
-                      </p>
-                      <div className="grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
-                        <Input value={editName} onChange={(e) => setEditName(e.target.value)} placeholder="Nom" />
-                        <Input value={editPhone} onChange={(e) => setEditPhone(e.target.value)} placeholder="Téléphone (facultatif)" />
-                        <div className="flex self-end gap-2">
-                          <Button
-                            variant="outline"
-                            onClick={() => setEditBranch(null)}
-                          >
-                            Annuler
-                          </Button>
-                          <Button
-                            loading={busy === "branch-edit"}
-                            onClick={() =>
-                              run("branch-edit", () => patch("/api/branches", { id: editBranch.id, name: editName, address: editAddress || null, phone: editPhone || null }), () => {
-                                setEditBranch(null);
-                                qc.invalidateQueries({ queryKey: ["branches"] });
-                              })
-                            }
-                          >
-                            Enregistrer
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="mt-2">
-                        <Input value={editAddress} onChange={(e) => setEditAddress(e.target.value)} placeholder="Adresse (facultatif)" />
-                      </div>
-                      <ApiErrorText error={errors["branch-edit"]} />
-                    </div>
-                  )}
-                  {canManageBranches && (
-                    <div className="grid gap-3 rounded-control bg-surface p-3 sm:grid-cols-[1fr_auto]">
-                      <div className="space-y-2">
-                        <Input value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="Nom de la nouvelle succursale" />
-                        <Input value={branchAddress} onChange={(e) => setBranchAddress(e.target.value)} placeholder="Adresse (facultatif)" />
-                      </div>
-                      <div className="self-end">
-                        <Button
-                          variant="outline"
-                          loading={busy === "branch"}
-                          onClick={() =>
-                            run("branch", () => post("/api/branches", { name: branchName, address: branchAddress || undefined }), () => {
-                              setBranchName("");
-                              setBranchAddress("");
-                            })
-                          }
-                        >
-                          Ajouter
-                        </Button>
-                      </div>
-                      <ApiErrorText error={errors.branch} />
-                    </div>
-                  )}
-                </div>
-              </Card>
-
-              {canManageBranches && (
-                <Card title="Accès aux succursales" subtitle="Un membre ne travaille que dans les succursales qui lui sont assignées." icon={KeyRound}>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Field label="Membre">
-                      <Select value={grantMember} onChange={(e) => setGrantMember(e.target.value)}>
-                        <option value="">— choisir —</option>
-                        {members.data?.map((m) => (
-                          <option key={m.userId} value={m.userId}>{m.user.name}</option>
-                        ))}
-                      </Select>
-                    </Field>
-                    <Field label="Succursale">
-                      <Select value={grantBranch} onChange={(e) => setGrantBranch(e.target.value)}>
-                        <option value="">— choisir —</option>
-                        {branches.data?.map((b) => (
-                          <option key={b.id} value={b.id}>{b.name}</option>
-                        ))}
-                      </Select>
-                    </Field>
-                  </div>
-                  <div className="mt-3">
-                    <ApiErrorText error={errors.grant} />
-                    <Button
-                      loading={busy === "grant"}
-                      disabled={!grantMember || !grantBranch}
-                      onClick={() =>
-                        run("grant", () => post("/api/branches/access", { branchId: grantBranch, userId: grantMember }), () => {
-                          setGrantMember("");
-                          setGrantBranch("");
-                        })
-                      }
-                      className="w-full"
-                    >
-                      Accorder l’accès
-                    </Button>
-                  </div>
-                </Card>
-              )}
+              <BranchesManager canManage={canManageBranches} />
+              {canManageBranches && <StaffAssignments />}
             </div>
           )}
 

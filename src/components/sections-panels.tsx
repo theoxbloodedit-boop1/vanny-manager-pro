@@ -38,6 +38,15 @@ interface Expense {
   currency: string;
   note: string | null;
   createdAt: string;
+  branchId?: string | null;
+}
+
+interface ExpenseBranch {
+  id: string;
+  name: string;
+  isActive?: boolean;
+  myRole?: string;
+  myStatus?: string;
 }
 
 export function ExpensePanel() {
@@ -47,19 +56,34 @@ export function ExpensePanel() {
   const [currency, setCurrency] = useState<"USD" | "CDF">("CDF");
   const [category, setCategory] = useState("autres");
   const [error, setError] = useState("");
+  // 0024 — une dépense appartient à une succursale (ou à toute l'entreprise,
+  // réservé au propriétaire / admin). Sans succursale, un gérant reçoit 403.
+  const [branchChoice, setBranchChoice] = useState<string | null>(null);
 
   const expenses = useQuery<Expense[]>({
     queryKey: ["expenses"],
     queryFn: () => getJson<Expense[]>("/api/expenses"),
   });
+  const branchesQ = useQuery<ExpenseBranch[]>({
+    queryKey: ["branches"],
+    queryFn: () => getJson<ExpenseBranch[]>("/api/branches"),
+  });
+  const allBranches = branchesQ.data ?? [];
+  const orgWide = allBranches.some((b) => b.myRole === "owner" || b.myRole === "admin");
+  const usable = allBranches.filter((b) => b.isActive !== false && b.myStatus !== "suspended");
+  const branchNames = new Map(allBranches.map((b) => [b.id, b.name]));
+  // Par défaut : « Toute l'entreprise » pour le propriétaire, sinon la 1re succursale.
+  const branchId = branchChoice ?? (orgWide ? "" : (usable[0]?.id ?? ""));
 
   async function add() {
     setError("");
     const amt = Number(amount);
     if (!label.trim()) return setError("Saisissez la description.");
     if (!amt || amt <= 0) return setError("Montant invalide.");
+    if (!branchId && !orgWide) return setError("Choisissez la succursale.");
     try {
       await postJson("/api/expenses", {
+        ...(branchId ? { branchId } : {}),
         label: label.trim(),
         amountMinor: Math.round(amt * (currency === "USD" ? 100 : 1)),
         currency,
@@ -77,6 +101,18 @@ export function ExpensePanel() {
     <Card title="Dépenses" subtitle="Sorties d'argent hors caisse." icon={Banknote}>
       <div className="space-y-3">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {(orgWide ? usable.length > 0 : usable.length > 1) && (
+            <Field label="Succursale">
+              <Select value={branchId} onChange={(e) => setBranchChoice(e.target.value)}>
+                {orgWide && <option value="">🏢 Toute l’entreprise</option>}
+                {usable.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
           <Field label="Description">
             <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Ex. Loyer du mois" />
           </Field>
@@ -122,7 +158,7 @@ export function ExpensePanel() {
                 <div className="min-w-0">
                   <p className="truncate font-semibold">{e.label}</p>
                   <p className="text-xs text-muted-foreground">
-                    {e.category} · {new Date(e.createdAt).toLocaleDateString("fr-FR")}
+                    {e.category} · {e.branchId ? (branchNames.get(e.branchId) ?? "Succursale") : "Entreprise"} · {new Date(e.createdAt).toLocaleDateString("fr-FR")}
                   </p>
                 </div>
                 <span className="font-bold tabular-nums">{formatMinor(e.amountMinor, e.currency as "USD" | "CDF")}</span>

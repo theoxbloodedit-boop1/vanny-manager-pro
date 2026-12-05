@@ -110,6 +110,7 @@ export function diagnosticRef(e: unknown): string {
         (typeof o.constraint === "string" && o.constraint) ||
         (typeof o.column === "string" && o.column) ||
         msg.match(/"([A-Za-z0-9_.]{1,63})"/)?.[1] ||
+        msg.match(/permission denied for (?:table|relation|view|sequence|function|schema) ([A-Za-z0-9_.]{1,63})/)?.[1] ||
         (typeof o.table === "string" && o.table) ||
         "";
       return `PG-${o.code}${ident ? ` ${ident}` : ""} · ${tag}`;

@@ -26,3 +26,10 @@ describe("500 diagnostic — database unreachable", () => {
     expect(diagnosticRef(wrapped)).toMatch(/^DB-CONNEXION · [0-9A-Z]{6}$/);
   });
 });
+
+describe("500 diagnostic — unquoted identifiers", () => {
+  it("permission denied for table X (no quotes, no table field) → X", () => {
+    expect(diagnosticRef(Object.assign(new Error("permission denied for table expenses"), { code: "42501" }))).toMatch(/^PG-42501 expenses · /);
+    expect(diagnosticRef(Object.assign(new Error("permission denied for function unaccent"), { code: "42501" }))).toMatch(/^PG-42501 unaccent · /);
+  });
+});

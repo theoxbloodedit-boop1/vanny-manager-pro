@@ -47,6 +47,7 @@ import {
 } from "../lib/catalog-templates";
 import { ApiError, isUniqueViolation } from "./errors";
 import { requireActiveOrg } from "./members";
+import { insertActivityWithCategories } from "./activity-seed";
 import { authorize } from "./rbac/authorize";
 import { lockProduct } from "./inventory";
 import {
@@ -376,37 +377,15 @@ export async function listActivities(headers: Headers) {
 export async function createActivity(headers: Headers, raw: unknown) {
   const body = activityBody.parse(raw);
   const { userId, orgId } = await requireActiveOrg(headers);
-  const tpl = SECTOR_TEMPLATES[body.sector];
-  const name = body.name ?? tpl.label;
-  const id = uuidv7();
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "categories.manage" });
-    const dup = await db
-      .select({ id: activities.id })
-      .from(activities)
-      .where(sql`lower(${activities.name}) = lower(${name})`)
-      .limit(1);
-    if (dup.length > 0) throw new ApiError(409, "ACTIVITY_EXISTS", "Une activité porte déjà ce nom.");
-    const [{ n }] = (await db.select({ n: sql<number>`count(*)::int` }).from(activities)) as [{ n: number }];
-    await db.insert(activities).values({ id, orgId, sector: body.sector, name, sortOrder: Number(n) });
-    let createdCategories = 0;
-    if (body.withDefaultCategories !== false) {
-      for (const [i, catName] of tpl.defaultCategories.entries()) {
-        const res = await db
-          .insert(categories)
-          .values({ id: uuidv7(), orgId, activityId: id, name: catName, sortOrder: i })
-          .onConflictDoNothing()
-          .returning({ id: categories.id });
-        createdCategories += res.length;
-      }
-    }
-    await db.insert(activityLog).values({
+    return insertActivityWithCategories(db, {
       orgId,
-      actorId: userId,
-      action: "Activité créée",
-      detail: { activityId: id, sector: body.sector, name },
+      userId,
+      sector: body.sector,
+      name: body.name,
+      withDefaultCategories: body.withDefaultCategories,
     });
-    return { id, name, sector: body.sector, createdCategories };
   });
 }
 

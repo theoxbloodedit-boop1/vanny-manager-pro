@@ -9,6 +9,8 @@ import {
   BRANCH_SCOPED,
   parseRoleList,
   effectivePermissions,
+  assignmentPermissions,
+  isOrgWideRole,
   type Permission,
   type Role,
 } from "./permissions";
@@ -33,7 +35,8 @@ export class AuthorizationError extends Error {
     | "APPROVAL_REVOKED"
     | "ORG_READ_ONLY"
     | "ORG_SUSPENDED"
-    | "MEMBER_SUSPENDED";
+    | "MEMBER_SUSPENDED"
+    | "BRANCH_ACCESS_SUSPENDED";
   readonly status = 403;
   constructor(reason: AuthorizationError["reason"], message: string) {
     super(message);
@@ -133,24 +136,23 @@ export async function resolveMembership(db: TenantDb, userId: string) {
   return { memberId: r.memberId, role: r.role, status: r.status ?? "active", grants: r.grants ?? [], denies: r.denies ?? [] };
 }
 
-export async function authorize(
-  db: TenantDb,
-  ctx: AuthzContext,
-): Promise<Role> {
-  const membership = await resolveMembership(db, ctx.userId);
-  const roleStr = membership?.role ?? null;
-  if (roleStr === null || !membership) {
+/**
+ * Membership + person-wide checks shared by every authorization path:
+ * member of THIS org, approval still in effect (non-owners), not suspended.
+ */
+async function loadSubject(db: TenantDb, userId: string) {
+  const membership = await resolveMembership(db, userId);
+  if (!membership) {
     throw new AuthorizationError(
       "NOT_A_MEMBER",
       "Vous n’êtes pas membre de cette organisation.",
     );
   }
-
   // Non-owner, non-verified members act only while their manual approval is in
   // effect. Checked on every call so a revocation takes effect immediately.
-  const roles = parseRoleList(roleStr);
+  const roles = parseRoleList(membership.role);
   if (!roles.includes("owner")) {
-    await ensureApprovalInEffect(ctx.userId);
+    await ensureApprovalInEffect(userId);
     // 0023 — a suspended / removed employee is blocked on EVERY action,
     // immediately (no reconnection needed). The Owner can never be suspended.
     if (membership.status !== "active") {
@@ -162,51 +164,157 @@ export async function authorize(
       );
     }
   }
+  return { ...membership, roles, orgWide: isOrgWideRole(membership.role) };
+}
 
-  if (!effectivePermissions(roleStr, membership).has(ctx.permission)) {
+type Subject = Awaited<ReturnType<typeof loadSubject>>;
+
+/** 0024 — the staff assignment of `userId` in `branchId` (null = none). */
+async function loadAssignment(db: TenantDb, userId: string, branchId: string) {
+  const [a] = await db
+    .select({
+      role: branchAccess.role,
+      status: branchAccess.status,
+      grants: branchAccess.permissionGrants,
+      denies: branchAccess.permissionDenies,
+    })
+    .from(branchAccess)
+    .where(and(eq(branchAccess.userId, userId), eq(branchAccess.branchId, branchId)))
+    .limit(1);
+  return a ?? null;
+}
+
+async function orgAccessGate(db: TenantDb, permission: Permission) {
+  // F5 — the SaaS platform's sanction (manual) or expired subscription
+  // (automatic read-only) applies to EVERY member, owners included.
+  try {
+    await enforceOrgAccess(db, permission);
+  } catch (e) {
+    if (e instanceof OrgAccessError) throw new AuthorizationError(e.reason, e.message);
+    throw e;
+  }
+}
+
+export async function authorize(
+  db: TenantDb,
+  ctx: AuthzContext,
+): Promise<Role> {
+  const subject = await loadSubject(db, ctx.userId);
+  const basePerms = effectivePermissions(subject.role, subject);
+
+  if (BRANCH_SCOPED.has(ctx.permission) && !ctx.branchId) {
+    if (!basePerms.has(ctx.permission)) {
+      throw new AuthorizationError("FORBIDDEN", `Le rôle n’autorise pas : ${ctx.permission}`);
+    }
+    // A branch-scoped permission must always be checked against a branch.
+    // Failing closed here prevents a future caller from silently dropping
+    // the branchId and widening access.
+    throw new AuthorizationError(
+      "NO_BRANCH_ACCESS",
+      `La permission ${ctx.permission} nécessite une succursale.`,
+    );
+  }
+
+  // Owners and admins pilot the whole organization: they reach every branch
+  // without an assignment. Every other role works ONLY in the branches it is
+  // assigned to, with the role / rights of THAT assignment (0024) — for any
+  // permission as soon as a branch is targeted (branch_id tampering → 403).
+  if (ctx.branchId && !subject.orgWide) {
+    const a = await loadAssignment(db, ctx.userId, ctx.branchId);
+    if (!a) {
+      if (!basePerms.has(ctx.permission)) {
+        throw new AuthorizationError("FORBIDDEN", `Le rôle n’autorise pas : ${ctx.permission}`);
+      }
+      // Compatibility (pre-0024 seats): a member with NO assignment anywhere
+      // keeps his org-level READ rights on a branch (e.g. an accountant
+      // viewing a cash session). Branch-scoped actions (sell, cash, stock
+      // moves, expenses) always need a real, active assignment.
+      if (!BRANCH_SCOPED.has(ctx.permission)) {
+        const any = await db.select({ id: branchAccess.id }).from(branchAccess).where(eq(branchAccess.userId, ctx.userId)).limit(1);
+        if (any.length === 0) {
+          await orgAccessGate(db, ctx.permission);
+          return subject.roles[0] as Role;
+        }
+      }
+      throw new AuthorizationError(
+        "NO_BRANCH_ACCESS",
+        "Vous n’avez pas d’accès à cette succursale.",
+      );
+    }
+    if (a.status !== "active") {
+      throw new AuthorizationError(
+        "BRANCH_ACCESS_SUSPENDED",
+        "Votre accès à cette succursale est suspendu par le propriétaire.",
+      );
+    }
+    const perms = assignmentPermissions(subject.role, subject, a);
+    if (!perms.has(ctx.permission)) {
+      throw new AuthorizationError(
+        "FORBIDDEN",
+        `Votre rôle dans cette succursale n’autorise pas : ${ctx.permission}`,
+      );
+    }
+    await orgAccessGate(db, ctx.permission);
+    return (parseRoleList(a.role ?? subject.role)[0] ?? subject.roles[0]) as Role;
+  }
+
+  if (!basePerms.has(ctx.permission)) {
     throw new AuthorizationError(
       "FORBIDDEN",
       `Le rôle n’autorise pas : ${ctx.permission}`,
     );
   }
+  await orgAccessGate(db, ctx.permission);
+  return subject.roles[0] as Role;
+}
 
-  // F5 — the SaaS platform's sanction (manual) or expired subscription
-  // (automatic read-only) applies to EVERY member, owners included.
-  try {
-    await enforceOrgAccess(db, ctx.permission);
-  } catch (e) {
-    if (e instanceof OrgAccessError) throw new AuthorizationError(e.reason, e.message);
-    throw e;
-  }
-
-  if (BRANCH_SCOPED.has(ctx.permission)) {
-    if (!ctx.branchId) {
-      // A branch-scoped permission must always be checked against a branch.
-      // Failing closed here prevents a future caller from silently dropping
-      // the branchId and widening access.
-      throw new AuthorizationError(
-        "NO_BRANCH_ACCESS",
-        `La permission ${ctx.permission} nécessite une succursale.`,
-      );
+/**
+ * 0024 — Authorization for a CONSOLIDATED read (reports, stock, movements…).
+ *
+ * - `branchId` given → exactly `authorize()` for that branch → [branchId].
+ * - Owner / Admin → whole organization → `branchIds: null` (= every branch).
+ * - Other roles → ONLY the active assignments whose (branch) role grants the
+ *   permission. A manager of ONE branch no longer sees the whole company.
+ * - Compatibility: a member with NO assignment at all (legacy org-level
+ *   seat, e.g. an accountant) keeps the pre-0024 behaviour (role-wide).
+ */
+export async function authorizeBranchScope(
+  db: TenantDb,
+  ctx: { userId: string; permission: Permission; branchId?: string | null | undefined },
+): Promise<{ orgWide: boolean; branchIds: string[] | null }> {
+  if (ctx.branchId) {
+    // A malformed id (query string) must not reach SQL as a uuid cast error.
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ctx.branchId)) {
+      throw new AuthorizationError("NO_BRANCH_ACCESS", "Succursale inconnue.");
     }
-    // Owners and admins pilot the whole organization: they reach every branch
-    // without a per-branch grant. Other roles (manager, cashier, seller,
-    // stock_manager, accountant) work only in the branches assigned to them.
-    const isOrgWide = roles.some((r) => r === "owner" || r === "admin");
-    if (!isOrgWide) {
-      const grants = await db
-        .select({ id: branchAccess.id })
-        .from(branchAccess)
-        .where(and(eq(branchAccess.userId, ctx.userId), eq(branchAccess.branchId, ctx.branchId)))
-        .limit(1);
-      if (grants.length === 0) {
-        throw new AuthorizationError(
-          "NO_BRANCH_ACCESS",
-          "Vous n’avez pas d’accès à cette succursale.",
-        );
-      }
-    }
+    await authorize(db, { userId: ctx.userId, permission: ctx.permission, branchId: ctx.branchId });
+    return { orgWide: false, branchIds: [ctx.branchId] };
   }
-
-  return roles[0] as Role;
+  const subject: Subject = await loadSubject(db, ctx.userId);
+  if (subject.orgWide) {
+    await authorize(db, { userId: ctx.userId, permission: ctx.permission });
+    return { orgWide: true, branchIds: null };
+  }
+  const rows = await db
+    .select({
+      branchId: branchAccess.branchId,
+      role: branchAccess.role,
+      status: branchAccess.status,
+      grants: branchAccess.permissionGrants,
+      denies: branchAccess.permissionDenies,
+    })
+    .from(branchAccess)
+    .where(eq(branchAccess.userId, ctx.userId));
+  if (rows.length === 0) {
+    await authorize(db, { userId: ctx.userId, permission: ctx.permission });
+    return { orgWide: false, branchIds: null };
+  }
+  const allowed = rows
+    .filter((r) => r.status === "active" && assignmentPermissions(subject.role, subject, r).has(ctx.permission))
+    .map((r) => r.branchId);
+  if (allowed.length === 0) {
+    throw new AuthorizationError("FORBIDDEN", `Votre rôle n’autorise pas : ${ctx.permission}`);
+  }
+  await orgAccessGate(db, ctx.permission);
+  return { orgWide: false, branchIds: allowed };
 }

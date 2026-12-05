@@ -265,3 +265,48 @@ export function effectivePermissions(role: string, adj?: MemberAdjustments | nul
   for (const d of adj.denies ?? []) if (isDelegable(d)) out.delete(d);
   return out;
 }
+
+/** 0024 — one staff assignment (branch_access row) as seen by the RBAC. */
+export interface AssignmentAdjustments {
+  /** Role in this branch; null = the member's main role (pre-0024 rows). */
+  role?: string | null;
+  grants?: readonly string[] | null;
+  denies?: readonly string[] | null;
+}
+
+/**
+ * 0024 — Permissions of a person IN ONE BRANCH:
+ *   role of the assignment (or main role) → person-wide Owner adjustments
+ *   (0023) → this assignment's adjustments. Only delegable codes move.
+ * An Owner is never restricted. A branch role NEVER leaks to another branch:
+ * callers evaluate the assignment of the requested branch only.
+ */
+export function assignmentPermissions(
+  memberRole: string,
+  memberAdj: MemberAdjustments | null | undefined,
+  a: AssignmentAdjustments,
+): Set<Permission> {
+  if (parseRoleList(memberRole).includes("owner")) return effectivePermissions(memberRole);
+  const branchRole = a.role && parseRoleList(a.role).length > 0 && !parseRoleList(a.role).includes("owner") ? a.role : memberRole;
+  const out = effectivePermissions(branchRole, memberAdj);
+  for (const g of a.grants ?? []) if (isDelegable(g)) out.add(g);
+  for (const d of a.denies ?? []) if (isDelegable(d)) out.delete(d);
+  return out;
+}
+
+/** Owner / Admin pilot the whole organization (every branch, no assignment needed). */
+export function isOrgWideRole(role: string): boolean {
+  return parseRoleList(role).some((r) => r === "owner" || r === "admin");
+}
+
+/** French labels shown to the Owner and the staff. */
+export const ROLE_LABELS: Record<Role, string> = {
+  owner: "Propriétaire",
+  admin: "Administrateur",
+  manager: "Gérant",
+  cashier: "Caissier",
+  seller: "Vendeur",
+  stock_manager: "Gestionnaire de stock",
+  accountant: "Comptable",
+};
+
