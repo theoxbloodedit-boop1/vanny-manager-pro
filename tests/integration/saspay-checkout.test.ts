@@ -243,6 +243,17 @@ describe("SasPay online payment", () => {
     expect(bad.status).toBe(401);
     const old = await handleSasPayWebhook(webhook({ event: "transaction.success", data: {} }, { ageSeconds: 600 }));
     expect(old.status).toBe(401);
+    // SasPay's « is this URL online? » check (unsigned): 200, but nothing done.
+    const probe = await handleSasPayWebhook(
+      new Request("http://localhost/api/webhooks/saspay", { method: "POST", headers: { "content-type": "application/json" }, body: '{"event":"webhook.test"}' }),
+    );
+    expect(probe).toMatchObject({ status: 200, body: { verified: false, ignored: true, reason: "UNSIGNED" } });
+    // Secret not on Vercel yet (webhook being created): 200, nothing done.
+    const saved = process.env.SASPAY_WEBHOOK_SECRET;
+    delete process.env.SASPAY_WEBHOOK_SECRET;
+    const early = await handleSasPayWebhook(webhook({ event: "transaction.success", data: {} }));
+    process.env.SASPAY_WEBHOOK_SECRET = saved;
+    expect(early).toMatchObject({ status: 200, body: { ignored: true, reason: "NOT_CONFIGURED" } });
     expect(await payments(orgId)).toHaveLength(0);
   });
 

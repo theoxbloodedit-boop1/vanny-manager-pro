@@ -3,6 +3,15 @@ import { Plus_Jakarta_Sans } from "next/font/google";
 import { Providers } from "@/lib/providers";
 import { ServiceWorkerRegister } from "@/components/sw-register";
 import "./globals.css";
+import { resolvePublicAppURL } from "@/auth/base-url";
+
+function metadataOrigin(): string {
+  try {
+    return resolvePublicAppURL();
+  } catch {
+    return "http://localhost:3000";
+  }
+}
 
 /**
  * Typo système : Plus Jakarta Sans, chargée et bundlée par next/font
@@ -17,9 +26,9 @@ const jakarta = Plus_Jakarta_Sans({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL(
-    process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
-  ),
+  // Real domain in production (APP_PRODUCTION_URL), so shared links and
+  // icons never point to « localhost ».
+  metadataBase: new URL(metadataOrigin()),
   title: {
     default: "VANNY MANAGER PRO — Gérez votre activité, proprement",
     template: "%s · VANNY MANAGER PRO",

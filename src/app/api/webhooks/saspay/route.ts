@@ -20,3 +20,8 @@ export async function POST(req: Request): Promise<Response> {
     return NextResponse.json({ error: "INTERNAL" }, { status: 500 });
   }
 }
+
+/** GET — lets SasPay (or a person) check the address is online. Does nothing. */
+export function GET(): Response {
+  return NextResponse.json({ ok: true, service: "saspay-webhook" }, { headers: { "Cache-Control": "no-store" } });
+}

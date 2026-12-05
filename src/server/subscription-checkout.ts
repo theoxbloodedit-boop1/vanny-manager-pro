@@ -602,9 +602,21 @@ export async function reconcileOpenCheckouts(
 
 export async function handleSasPayWebhook(req: Request): Promise<{ status: number; body: Record<string, unknown> }> {
   const cfg = readSasPayConfig();
-  if (!cfg.config?.webhookSecret) return { status: 503, body: { error: "NOT_CONFIGURED" } };
   const rawBody = await req.text();
   if (rawBody.length > 64_000) return { status: 413, body: { error: "TOO_LARGE" } };
+  // SasPay checks the URL answers BEFORE creating the webhook — at that moment
+  // the secret (shown only after creation) cannot be on Vercel yet, and the
+  // check may be unsigned. Answer 200 but DO NOTHING: a webhook here only
+  // triggers a re-check with the SasPay API, so an unverified call is useless
+  // to an attacker. A call that IS signed but with a wrong secret stays a 401
+  // (visible in the SasPay webhook log → the operator sees the mismatch).
+  if (!cfg.config?.webhookSecret) {
+    console.warn("[saspay] webhook received but SASPAY_WEBHOOK_SECRET is not set — ignored");
+    return { status: 200, body: { ok: true, verified: false, ignored: true, reason: "NOT_CONFIGURED" } };
+  }
+  if (!req.headers.get("x-webhook-signature")) {
+    return { status: 200, body: { ok: true, verified: false, ignored: true, reason: "UNSIGNED" } };
+  }
   const ok = verifyWebhookSignature({
     rawBody,
     signature: req.headers.get("x-webhook-signature"),

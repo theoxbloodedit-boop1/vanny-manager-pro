@@ -68,6 +68,14 @@ Tableau de bord SasPay → Webhooks → ajouter :
 - Événements : `transaction.success` (et si possible `transaction.failed`,
   `transaction.cancelled`)
 - Copier le **signing secret** (affiché une seule fois).
+- **À faire APRÈS la mise en ligne du code** : SasPay teste l'adresse avant
+  d'accepter le webhook. Si le code n'est pas encore en ligne, SasPay affiche
+  « Cet endpoint webhook ne répond pas correctement ».
+- Test rapide : ouvrir `https://<votre-domaine>/api/webhooks/saspay` dans un
+  navigateur doit afficher `{"ok":true,"service":"saspay-webhook"}`.
+- Tant que `SASPAY_WEBHOOK_SECRET` n'est pas sur Vercel, l'adresse répond 200
+  mais **ignore** les appels (aucun abonnement prolongé) : on peut donc créer le
+  webhook d'abord, puis mettre le secret sur Vercel et redéployer.
 
 ### 4. Variables Vercel (Production)
 
