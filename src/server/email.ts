@@ -39,6 +39,8 @@
  * built-in `/api/auth/send-verification-email` endpoint.
  */
 import { isVirtualEmail } from "./phone";
+import { captureResetToken } from "./reset-link-capture";
+import { buildResetPasswordLink } from "../auth/base-url";
 
 export interface OutboundMail {
   to: string;
@@ -307,6 +309,13 @@ export async function sendVerificationEmail(payload: {
 export async function sendPasswordResetEmail(payload: {
   user: EmailUser;
   url: string;
+  token?: string;
 }): Promise<void> {
-  await deliverMail(passwordResetContent(payload.user, payload.url));
+  // ADR-0014 §4.3: inside an operator "assisted recovery" request the token is
+  // handed back to the operator flow and NO mail is sent.
+  if (payload.token && captureResetToken(payload.user.email, payload.token)) return;
+  // Customer-facing link on the stable public domain, straight to our page
+  // (never the deployment subdomain, which may sit behind Vercel's login).
+  const url = payload.token ? buildResetPasswordLink(payload.token) : payload.url;
+  await deliverMail(passwordResetContent(payload.user, url));
 }

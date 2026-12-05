@@ -563,6 +563,10 @@ export default function HomePage() {
           <p className="text-xs text-muted-foreground">
             Nous n’affichons jamais une fonctionnalité qui n’existe pas.
           </p>
+          <nav className="flex gap-4 text-xs text-muted-foreground">
+            <Link href="/conditions" className="underline">Conditions d’utilisation</Link>
+            <Link href="/confidentialite" className="underline">Confidentialité</Link>
+          </nav>
         </div>
       </footer>
     </div>

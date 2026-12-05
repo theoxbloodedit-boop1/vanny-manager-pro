@@ -96,6 +96,73 @@ export async function signUpPhone(input: {
 }
 
 /**
+ * B1 « Mot de passe oublié » (email accounts). Always answers the same way
+ * whether the account exists or not (no account enumeration).
+ */
+export async function requestPasswordReset(email: string): Promise<AuthResult> {
+  const { status, json } = await call("/request-password-reset", {
+    method: "POST",
+    body: JSON.stringify({ email: email.trim() }),
+  });
+  if (status === 429) {
+    return { ok: false, error: "Trop de demandes. Attendez une minute puis réessayez." };
+  }
+  if (status >= 400) {
+    return { ok: false, error: String(json.message ?? "Demande impossible") };
+  }
+  return { ok: true };
+}
+
+/** Set a new password with the single-use token from the link. */
+export async function resetPassword(input: {
+  token: string;
+  newPassword: string;
+}): Promise<AuthResult & { expired?: boolean }> {
+  const { status, json } = await call("/reset-password", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (status >= 400) {
+    const code = String(json.code ?? "");
+    if (code === "INVALID_TOKEN" || code === "USER_NOT_FOUND") {
+      return { ok: false, expired: true, error: "Ce lien a expiré ou a déjà servi." };
+    }
+    if (code === "PASSWORD_TOO_SHORT") {
+      return { ok: false, error: "Mot de passe trop court : 8 caractères minimum." };
+    }
+    if (code === "PASSWORD_TOO_LONG") {
+      return { ok: false, error: "Mot de passe trop long." };
+    }
+    if (status === 429) {
+      return { ok: false, error: "Trop d’essais. Attendez une minute puis réessayez." };
+    }
+    return { ok: false, error: String(json.message ?? "Changement impossible") };
+  }
+  return { ok: true };
+}
+
+/** Public support info (VANNY WhatsApp + whether email reset works). */
+export async function fetchSupportInfo(): Promise<{ supportPhone: string; emailReset: boolean }> {
+  try {
+    const res = await fetch("/api/public/support", { cache: "no-store" });
+    if (!res.ok) return { supportPhone: "", emailReset: false };
+    const j = (await res.json()) as { supportPhone?: string; emailReset?: boolean };
+    return { supportPhone: j.supportPhone ?? "", emailReset: j.emailReset === true };
+  } catch {
+    return { supportPhone: "", emailReset: false };
+  }
+}
+
+/** wa.me link to VANNY support, pre-filled. Null when no number is set. */
+export function supportWhatsAppUrl(supportPhone: string, message: string): string | null {
+  let digits = supportPhone.replace(/\D/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  else if (digits.startsWith("0")) digits = `243${digits.slice(1)}`;
+  if (digits.length < 9) return null;
+  return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+}
+
+/**
  * Runtime caches (Serwist defaultCache) that can hold user-specific responses
  * (/api/*, pages, RSC payloads). Static assets and the precache are kept.
  */

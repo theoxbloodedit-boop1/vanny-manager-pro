@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -40,6 +41,7 @@ export default function AuthPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [inviteEmail, setInviteEmail] = useState<string>();
+  const [accepted, setAccepted] = useState(false);
 
   // ADR-0017: honor a shared invitation link (client-side only, no API).
   // Reading window.location on mount and seeding state from it is the
@@ -67,6 +69,10 @@ export default function AuthPage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (mode === "signup" && !accepted) {
+      setError("Cochez la case pour accepter les conditions d’utilisation.");
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -224,6 +230,39 @@ export default function AuthPage() {
             />
           </Field>
 
+          {mode === "signin" && (
+            <div className="-mt-1 flex justify-end">
+              <Link
+                href="/auth/mot-de-passe-oublie"
+                className="inline-flex min-h-10 items-center text-sm font-semibold text-primary"
+              >
+                Mot de passe oublié ?
+              </Link>
+            </div>
+          )}
+
+          {mode === "signup" && (
+            <label className="flex cursor-pointer items-start gap-3 rounded-control border border-border p-3 text-sm leading-5">
+              <input
+                type="checkbox"
+                checked={accepted}
+                onChange={(e) => setAccepted(e.target.checked)}
+                className="mt-0.5 size-5 shrink-0 accent-primary"
+              />
+              <span className="text-muted-foreground">
+                J’accepte les{" "}
+                <Link href="/conditions" target="_blank" className="font-semibold text-primary underline">
+                  conditions d’utilisation
+                </Link>{" "}
+                et la{" "}
+                <Link href="/confidentialite" target="_blank" className="font-semibold text-primary underline">
+                  politique de confidentialité
+                </Link>
+                .
+              </span>
+            </label>
+          )}
+
           <ApiErrorText error={error} />
 
           <Button type="submit" loading={busy} className="w-full">
@@ -245,6 +284,10 @@ export default function AuthPage() {
         <ShieldCheck className="size-3.5 text-success" aria-hidden />
         Vos données restent dans votre organisation, isolées des autres clients.
       </p>
+      <nav className="-mt-3 flex justify-center gap-4 text-xs text-muted-foreground">
+        <Link href="/conditions" className="underline">Conditions</Link>
+        <Link href="/confidentialite" className="underline">Confidentialité</Link>
+      </nav>
     </main>
   );
 }

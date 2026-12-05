@@ -104,6 +104,12 @@ export function createAuth() {
       // none (default) / resend (optional) / capture (tests). The token in
       // `url` is signed by Better Auth and redeemed by the reset endpoint.
       sendResetPassword: sendPasswordResetEmail,
+      // Reset links (email or operator-issued, ADR-0014 §4.3) live 1 hour and
+      // are single-use (Better Auth consumes the verification row).
+      resetPasswordTokenExpiresIn: 60 * 60,
+      // A reset logs out every device: whoever had the old password (a
+      // stolen phone, an ex-employee) loses access immediately.
+      revokeSessionsOnPasswordReset: true,
     },
     plugins: [
       organization({

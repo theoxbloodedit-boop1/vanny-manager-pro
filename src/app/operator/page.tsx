@@ -5,8 +5,10 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   Inbox,
   KeyRound,
+  LifeBuoy,
   LogOut,
   Mail,
   MessageCircle,
@@ -52,10 +54,25 @@ interface RecentApproval {
   reason: string;
   at: string;
 }
+interface RecentResetLink {
+  name: string;
+  phone: string | null;
+  email: string;
+  reason: string;
+  at: string;
+}
 interface Approvals {
   pending: PendingUser[];
   pendingEmail: PendingEmailUser[];
   recent: RecentApproval[];
+  recentResets?: RecentResetLink[];
+}
+interface IssuedLink {
+  link: string;
+  expiresAt: string;
+  name: string;
+  phone: string | null;
+  whatsappUrl: string | null;
 }
 
 async function fetchApprovals(): Promise<Approvals> {
@@ -369,6 +386,8 @@ export default function OperatorPage() {
           )}
         </Card>
 
+        <RecoveryCard recentResets={data?.recentResets ?? []} />
+
         <Card
           title="Actions récentes"
           subtitle="Historique des validations et révocations (registre append-only)."
@@ -459,5 +478,148 @@ export default function OperatorPage() {
         </Card>
       </main>
     </div>
+  );
+}
+
+const DEFAULT_RESET_REASON = "Client rappelé sur son numéro WhatsApp — identité confirmée";
+
+/**
+ * ADR-0014 §4.3 — « Mot de passe oublié » assisté.
+ * The operator calls the customer back on the number ON FILE, then creates a
+ * single-use 1-hour link and sends it on WhatsApp. Audited server-side.
+ */
+function RecoveryCard({ recentResets }: { recentResets: RecentResetLink[] }) {
+  const qc = useQueryClient();
+  const [who, setWho] = useState("");
+  const [reason, setReason] = useState(DEFAULT_RESET_REASON);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [issued, setIssued] = useState<IssuedLink | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  async function issue() {
+    setBusy(true);
+    setError(undefined);
+    setIssued(null);
+    setCopied(false);
+    try {
+      const id = who.trim();
+      const res = await fetch("/api/operator/password-reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(id.includes("@") ? { email: id, reason } : { phone: id, reason }),
+      });
+      const body = (await res.json().catch(() => ({}))) as IssuedLink & { message?: string };
+      if (!res.ok) throw new Error(body.message || "Lien impossible à créer");
+      setIssued(body);
+      await qc.invalidateQueries({ queryKey: ["operator-approvals"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erreur inattendue");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card
+      title="Mot de passe oublié — aider un client"
+      subtitle="Le client vous écrit qu’il a oublié son mot de passe. Créez un lien à usage unique et envoyez-le sur WhatsApp."
+      icon={LifeBuoy}
+    >
+      <ol className="mb-4 list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+        <li>
+          <span className="font-semibold text-foreground">Rappelez</span> le client sur
+          le numéro du compte (pas sur un autre numéro) et vérifiez que c’est bien lui.
+        </li>
+        <li>Ne demandez jamais son mot de passe ni un code.</li>
+        <li>Créez le lien, puis envoyez-le avec le bouton WhatsApp.</li>
+      </ol>
+      <div className="space-y-3">
+        <Field label="Numéro WhatsApp ou email du compte">
+          <Input
+            value={who}
+            onChange={(e) => setWho(e.target.value)}
+            placeholder="0971234567 ou client@exemple.cd"
+            autoComplete="off"
+          />
+        </Field>
+        <Field label="Motif (consigné dans l’audit)" hint="Obligatoire pour la traçabilité.">
+          <Input value={reason} onChange={(e) => setReason(e.target.value)} minLength={4} />
+        </Field>
+        {error ? <p className="text-sm text-accent">{error}</p> : null}
+        <Button
+          loading={busy}
+          disabled={who.trim().length < 5 || reason.trim().length < 4}
+          onClick={issue}
+          className="w-full"
+        >
+          <KeyRound className="size-4" aria-hidden />
+          Créer le lien (valable 1 heure)
+        </Button>
+      </div>
+
+      {issued ? (
+        <div className="mt-4 space-y-3 rounded-control border border-success bg-success-soft p-3">
+          <p className="text-sm font-semibold">
+            Lien prêt pour {issued.name}
+            {issued.phone ? ` · ${issued.phone}` : ""}
+          </p>
+          <p className="break-all rounded-control bg-surface-raised p-2 font-mono text-xs">
+            {issued.link}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Marche une seule fois, jusqu’à {fmtDate(issued.expiresAt)}. Quand le client
+            change son mot de passe, ses autres appareils sont déconnectés.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {issued.whatsappUrl ? (
+              <a
+                href={issued.whatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-control bg-success px-4 text-sm font-semibold text-white"
+              >
+                <MessageCircle className="size-4" aria-hidden />
+                Envoyer sur WhatsApp
+              </a>
+            ) : null}
+            <Button
+              variant="outline"
+              className="min-h-11 flex-1"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(issued.link);
+                  setCopied(true);
+                } catch {
+                  setCopied(false);
+                }
+              }}
+            >
+              <Copy className="size-4" aria-hidden />
+              {copied ? "Copié" : "Copier le lien"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {recentResets.length > 0 ? (
+        <div className="mt-5">
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Derniers liens créés
+          </p>
+          <ul className="divide-y divide-border">
+            {recentResets.map((r) => (
+              <li key={`${r.email}-${r.at}`} className="py-2 text-sm">
+                <span className="font-semibold">{r.name}</span>{" "}
+                <span className="tabular-nums text-muted-foreground">· {r.phone ?? r.email}</span>
+                <p className="truncate text-xs text-muted-foreground">
+                  {r.reason} · {fmtDate(r.at)}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </Card>
   );
 }

@@ -56,3 +56,34 @@ export function resolveTrustedOrigins(
   }
   return [...origins];
 }
+
+/**
+ * The PUBLIC origin used in links we hand to people (reset links in emails,
+ * operator-issued recovery links sent over WhatsApp).
+ *
+ * Why not `resolveBaseURL()`: on Vercel it returns the DEPLOYMENT subdomain
+ * (`VERCEL_URL`), which Vercel's Deployment Protection may put behind a
+ * Vercel login — a customer opening such a link would be stuck. The stable
+ * production alias (`APP_PRODUCTION_URL`) is what customers must see.
+ * Order: APP_PRODUCTION_URL → NEXT_PUBLIC_APP_URL → resolveBaseURL().
+ */
+export function resolvePublicAppURL(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  for (const key of ["APP_PRODUCTION_URL", "NEXT_PUBLIC_APP_URL"] as const) {
+    const value = (env[key] ?? "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//.test(value)) return value;
+  }
+  return resolveBaseURL(env).replace(/\/+$/, "");
+}
+
+/** Path of the « choisir un nouveau mot de passe » page. */
+export const RESET_PASSWORD_PATH = "/auth/nouveau-mot-de-passe";
+
+/** Customer-facing reset link for a Better Auth reset token. */
+export function buildResetPasswordLink(
+  token: string,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  return `${resolvePublicAppURL(env)}${RESET_PASSWORD_PATH}?token=${encodeURIComponent(token)}`;
+}
