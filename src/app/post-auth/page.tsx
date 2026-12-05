@@ -12,6 +12,8 @@ import {
   MessageCircle,
 } from "lucide-react";
 import { Badge, Button, Card, Logo, Spinner } from "@/components/ui";
+import { fetchSupportInfo, resendVerificationEmail } from "@/lib/auth-client";
+import { OFFICIAL_WHATSAPP, whatsappLink } from "@/lib/contact";
 
 /**
  * Post-authentication orchestrator (Module A).
@@ -94,6 +96,25 @@ export default function PostAuthPage() {
     }
     if (me && !me.authenticated) router.replace("/auth");
   }, [me, router]);
+
+  // Is real email delivery configured? When it is NOT (MAIL_TRANSPORT=none),
+  // no verification email ever leaves: the account is activated by the VANNY
+  // team (/operator) — tell the truth and give a one-tap WhatsApp request.
+  const support = useQuery({
+    queryKey: ["public-support"],
+    queryFn: fetchSupportInfo,
+    staleTime: 3_600_000,
+  });
+  const emailOn = support.data?.emailReset === true;
+  const supportPhone = support.data?.supportPhone?.trim() || OFFICIAL_WHATSAPP;
+
+  const resendEmail = useCallback(async () => {
+    const email = me?.user?.email;
+    if (!email) return;
+    setNotice(undefined);
+    const r = await resendVerificationEmail(email);
+    setNotice(r.ok ? "Lien renvoyé. Regardez aussi dans le dossier « Spam »." : "Envoi impossible pour le moment. Réessayez dans quelques minutes.");
+  }, [me?.user?.email]);
 
   const loadDevLink = useCallback(async () => {
     setNotice(undefined);
@@ -182,13 +203,29 @@ export default function PostAuthPage() {
             icon={MessageCircle}
           >
             <div className="space-y-3">
-              <Button onClick={recheckVerification} loading={checking} className="w-full">
+              <ActivationWhatsApp phone={supportPhone} who={me.user?.phone ?? ""} name={me.user?.name ?? ""} />
+              <Button onClick={recheckVerification} loading={checking} variant="outline" className="w-full">
                 <CheckCircle2 className="size-4" aria-hidden />
                 J’ai été validé(e)
               </Button>
               {notice ? (
                 <p className="text-sm text-muted-foreground">{notice}</p>
               ) : null}
+            </div>
+          </Card>
+        ) : !emailOn && !devUrl && support.isSuccess && process.env.NODE_ENV === "production" ? (
+          <Card
+            title="Votre compte est presque prêt"
+            subtitle="L’équipe VANNY active votre compte. Envoyez-nous un message sur WhatsApp : c’est fait en quelques minutes."
+            icon={MessageCircle}
+          >
+            <div className="space-y-3">
+              <ActivationWhatsApp phone={supportPhone} who={me.user?.email ?? ""} name={me.user?.name ?? ""} />
+              <Button onClick={recheckVerification} loading={checking} variant="outline" className="w-full">
+                <CheckCircle2 className="size-4" aria-hidden />
+                Mon compte a été activé
+              </Button>
+              {notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
             </div>
           </Card>
         ) : (
@@ -203,7 +240,7 @@ export default function PostAuthPage() {
                 Ouvrir le lien de vérification (dév.)
               </Button>
             ) : (
-              <Button onClick={loadDevLink} variant="outline">
+              <Button onClick={emailOn ? resendEmail : loadDevLink} variant="outline">
                 Renvoyer le lien de vérification
               </Button>
             )}
@@ -285,3 +322,25 @@ export default function PostAuthPage() {
     </main>
   );
 }
+
+/** One-tap WhatsApp message asking the VANNY team to activate the account. */
+function ActivationWhatsApp({ phone, who, name }: { phone: string; who: string; name: string }) {
+  const href = whatsappLink(
+    phone,
+    `Bonjour VANNY, je viens de créer mon compte (${name}${who ? `, ${who}` : ""}). Pouvez-vous l’activer ? Merci.`,
+  );
+  if (!href) return null;
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      className="flex min-h-12 w-full items-center justify-center gap-2 rounded-control bg-success px-4 text-sm font-extrabold text-white hover:opacity-90"
+      data-testid="activation-whatsapp"
+    >
+      <MessageCircle className="size-4" aria-hidden />
+      Demander l’activation sur WhatsApp
+    </a>
+  );
+}
+
