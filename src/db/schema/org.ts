@@ -72,6 +72,8 @@ export const organizations = pgTable(
     /** Per-currency targets for the vault savings progress (minor units). */
     vaultGoalUsdMinor: bigint("vault_goal_usd_minor", { mode: "number" }).notNull().default(0),
     vaultGoalCdfMinor: bigint("vault_goal_cdf_minor", { mode: "number" }).notNull().default(0),
+    /** 0028 — default credit term (days) for credit sales without a due date. */
+    creditDaysDefault: integer("credit_days_default").notNull().default(30),
     settings: jsonb("settings").$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

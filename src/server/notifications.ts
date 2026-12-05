@@ -25,6 +25,8 @@ export const NOTIFICATION_TYPES = {
   "sale.created": "Nouvelle vente",
   "sale.cancelled": "Vente annulée ou remboursée",
   "sale.credit": "Vente à crédit",
+  "credit.overdue": "Crédits clients en retard (relances)",
+  "vault.due": "Factures du coffre bientôt dues",
   "stock.low": "Stock bas ou rupture",
   "batch.expiring": "Lots périmés ou qui expirent bientôt",
   "cash.variance": "Caisse fermée avec un écart",
@@ -393,9 +395,24 @@ const dailyDone = new Map<string, string>();
 
 async function ensureDailyAlerts(db: TenantDb, orgId: string) {
   const day = new Date().toISOString().slice(0, 10);
-  // Cheap per-instance memo: the lot scan runs at most once per org per day.
+  // Cheap per-instance memo: the daily scans run at most once per org per day
+  // (dedupeKey makes a second instance harmless).
   if (dailyDone.get(orgId) === day) return;
   dailyDone.set(orgId, day);
+  for (const scan of [dailyLotAlerts, dailyCreditAlerts, dailyVaultAlerts]) {
+    // Each scan in its own savepoint: one failing never hides the others.
+    await db.execute(sql`SAVEPOINT vanny_scan`);
+    try {
+      await scan(db, orgId, day);
+      await db.execute(sql`RELEASE SAVEPOINT vanny_scan`);
+    } catch (e) {
+      await db.execute(sql`ROLLBACK TO SAVEPOINT vanny_scan`).catch(() => undefined);
+      console.error("[daily-alerts] skipped:", e instanceof Error ? e.message : e);
+    }
+  }
+}
+
+async function dailyLotAlerts(db: TenantDb, orgId: string, day: string) {
   const { rows } = await db.execute(sql`
     SELECT b.id, b.lot_number, b.expires_on::text AS expires_on, p.name,
            (b.expires_on - CURRENT_DATE) AS days_left
@@ -410,7 +427,7 @@ async function ensureDailyAlerts(db: TenantDb, orgId: string) {
   if (lots.length === 0) return;
   const expired = lots.filter((l) => Number(l.days_left) < 0).length;
   const first = lots[0]!;
-  await notify(db, {
+  await notifySafe(db, {
     orgId,
     type: "batch.expiring",
     title: expired > 0 ? `${expired} lot(s) périmé(s) encore en stock` : `${lots.length} lot(s) expirent sous 30 jours`,
@@ -419,6 +436,78 @@ async function ensureDailyAlerts(db: TenantDb, orgId: string) {
     permission: "inventory.adjust",
     dedupeKey: `batch.expiring:${day}`,
   });
+}
+
+/** 0028 — RELANCES: overdue credit sales + payment promises due today. */
+async function dailyCreditAlerts(db: TenantDb, orgId: string, day: string) {
+  const { rows } = await db.execute(sql`
+    WITH org AS (
+      SELECT credit_days_default AS days, COALESCE(NULLIF(timezone, ''), 'Africa/Kinshasa') AS tz FROM organizations WHERE id = ${orgId}::uuid
+    ), open_credit AS (
+      SELECT s.id, s.currency::text AS currency,
+             s.total_minor - s.discount_minor
+               - COALESCE((SELECT SUM(p.amount_minor) FROM receivable_payments p WHERE p.sale_id = s.id AND p.org_id = s.org_id), 0) AS due,
+             COALESCE(s.credit_due_on, ((s.created_at AT TIME ZONE org.tz)::date + org.days)) AS due_on,
+             (now() AT TIME ZONE org.tz)::date AS today,
+             (SELECT r.promised_on FROM receivable_reminders r WHERE r.sale_id = s.id AND r.org_id = s.org_id AND r.promised_on IS NOT NULL
+                ORDER BY r.created_at DESC LIMIT 1) AS promised_on
+      FROM sales s CROSS JOIN org
+      WHERE s.org_id = ${orgId}::uuid AND s.status = 'completed' AND s.payment_method = 'credit' AND s.customer_id IS NOT NULL
+    )
+    SELECT currency,
+           COUNT(*) FILTER (WHERE due_on < today AND (promised_on IS NULL OR promised_on < today))::int AS late,
+           COALESCE(SUM(due) FILTER (WHERE due_on < today AND (promised_on IS NULL OR promised_on < today)), 0)::bigint AS late_due,
+           COUNT(*) FILTER (WHERE promised_on = today)::int AS promised_today
+    FROM open_credit WHERE due > 0
+    GROUP BY currency`);
+  const list = rows as Array<{ currency: string; late: number; late_due: number | string; promised_today: number }>;
+  const late = list.reduce((n, r) => n + Number(r.late), 0);
+  const promised = list.reduce((n, r) => n + Number(r.promised_today), 0);
+  if (late === 0 && promised === 0) return;
+  const amounts = list.filter((r) => Number(r.late_due) > 0).map((r) => money(Number(r.late_due), r.currency)).join(" + ");
+  const parts: string[] = [];
+  if (late > 0) parts.push(`${amounts} à récupérer.`);
+  if (promised > 0) parts.push(`${promised} client(s) ont promis de payer aujourd'hui.`);
+  parts.push("Ouvrez Clients pour relancer en un clic sur WhatsApp.");
+  await notifySafe(db, {
+    orgId,
+    type: "credit.overdue",
+    title: late > 0 ? `${late} crédit(s) client en retard` : `${promised} promesse(s) de paiement aujourd'hui`,
+    body: parts.join(" "),
+    link: "/admin?section=clients",
+    permission: SUPERVISORS,
+    dedupeKey: `credit.overdue:${day}`,
+  });
+}
+
+/** 0028 — COFFRE: obligations overdue or due within 3 days. */
+async function dailyVaultAlerts(db: TenantDb, orgId: string, day: string) {
+  const { rows } = await db.execute(sql`
+    SELECT title, currency, (amount_minor - paid_minor)::bigint AS remaining, due_at::date::text AS due_on,
+           (due_at < now()) AS late
+    FROM vault_obligations
+    WHERE org_id = ${orgId}::uuid AND status <> 'paid' AND due_at IS NOT NULL AND due_at <= now() + interval '3 days'
+    ORDER BY due_at
+    LIMIT 20`);
+  const list = rows as Array<{ title: string; currency: string; remaining: number | string; due_on: string; late: boolean }>;
+  if (list.length === 0) return;
+  const late = list.filter((o) => o.late).length;
+  const first = list[0]!;
+  await notifySafe(db, {
+    orgId,
+    type: "vault.due",
+    title: late > 0 ? `${late} facture(s) du coffre en retard` : `${list.length} facture(s) à payer sous 3 jours`,
+    body: `${first.title} — reste ${vaultMoney(Number(first.remaining), first.currency)} (échéance ${first.due_on.split("-").reverse().join("/")})${list.length > 1 ? ` et ${list.length - 1} autre(s)` : ""}.`,
+    link: "/admin?section=vault",
+    permission: ["vault.manage", "vault.deposit"],
+    dedupeKey: `vault.due:${day}`,
+  });
+}
+
+/** The vault stores amounts with 2 decimals in BOTH currencies (see vault-panel). */
+function vaultMoney(minor: number, currency: string) {
+  const s = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 }).format(minor / 100);
+  return `${s.replace(/\u202f|\u00a0/g, " ")} ${currency}`;
 }
 
 // ---------------------------------------------------------------------------

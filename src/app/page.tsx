@@ -1,588 +1,392 @@
-"use client";
-
+import type { Metadata, Viewport } from "next";
+import Image from "next/image";
 import Link from "next/link";
 import {
   ArrowRight,
+  BadgeCheck,
   Banknote,
+  BellRing,
+  Boxes,
+  Building2,
   Check,
-  KeyRound,
+  ChevronDown,
+  Landmark,
+  MessageCircle,
   Pill,
-  ShieldCheck,
   Scissors,
-  Store,
+  Shirt,
+  ShoppingBasket,
+  ShoppingCart,
+  Smartphone,
   Users,
-  UtensilsCrossed,
-  Wine,
-  Star,
+  Beer,
+  WifiOff,
 } from "lucide-react";
-import { Logo, LogoMark } from "@/components/ui";
-import { Reveal, StaggerGroup, CARD_HOVER } from "@/components/motion";
-import { motion } from "framer-motion";
-
 import { OFFICIAL_EMAIL, OFFICIAL_WHATSAPP, whatsappLink } from "@/lib/contact";
+import { resolvePublicAppURL } from "@/auth/base-url";
 
 export const dynamic = "force-static";
 
+export const viewport: Viewport = { themeColor: "#0b0820" };
+
+const YEAR = new Date().getFullYear();
+
 /**
- * Page d'accueil — vitrine SaaS.
+ * Page d'accueil — vitrine SaaS « anti-scroll » : 4 écrans courts.
  *
- * Règle du produit : on n'affiche jamais une fonctionnalité qui n'existe pas.
- * La page doit faire comprendre le SaaS en 10 secondes :
- *   1. CE QUE C'EST   — un espace pour gérer une activité de commerce
- *   2. POUR QUI       — pharmacie, bar, restaurant, salon, boutique
- *   3. POURQUOI       — contrôle total, équipes, devises, multi-succursales
+ * Règles :
+ *  - on n'affiche jamais une fonctionnalité qui n'existe pas ;
+ *  - pas d'avis ni de note inventés (ni dans la page, ni dans les données
+ *    structurées) : à ajouter seulement avec de vrais clients ;
+ *  - les textes visibles de la FAQ = ceux du JSON-LD (exigence Google).
  */
 
-const SECTORS = [
-  {
-    id: "boutique",
-    label: "Boutique",
-    icon: Store,
-    promise:
-      "Catalogue de produits, stock, prix en USD et CDF — sans jamais les confondre.",
-  },
-  {
-    id: "bar",
-    label: "Bar",
-    icon: Wine,
-    promise:
-      "Inventaire des consommations, équipes de soirée et succursales qui restent ordonnées.",
-  },
-  {
-    id: "restaurant",
-    label: "Restaurant",
-    icon: UtensilsCrossed,
-    promise:
-      "Produits, stock et équipes de salle : tout ce qui se passe en cuisine et en caisse, suivi.",
-  },
-  {
-    id: "salon",
-    label: "Salon / beauté",
-    icon: Scissors,
-    promise:
-      "Prestations, stock de produits et collaborateurs : une activité de service qui reste contrôlée.",
-  },
-  {
-    id: "pharmacy",
-    label: "Pharmacie",
-    icon: Pill,
-    promise:
-      "Références, stock rigoureux et facturation : une activité sensible, gérée avec précision.",
-  },
-] as const;
+const TITLE = "VannyManager Pro — Logiciel de gestion de commerce en RDC : caisse, stock, crédits clients";
+const DESCRIPTION =
+  "Caisse, stock, crédits clients et relances WhatsApp, coffre-fort et équipes, pour une ou plusieurs boutiques. USD et CDF séparés, fonctionne hors ligne. 15 jours gratuits, puis dès 5 $/mois.";
 
-const WHY = [
-  {
-    icon: ShieldCheck,
-    title: "Un contrôle total, en un tableau de bord",
-    text: "Organisation, catalogue, stock, équipes, succursales, branding : tout est visible et piloté depuis un même espace admin.",
+export const metadata: Metadata = {
+  title: { absolute: TITLE },
+  description: DESCRIPTION,
+  alternates: { canonical: "/" },
+  keywords: [
+    "logiciel de gestion de commerce RDC",
+    "logiciel de caisse Kinshasa",
+    "gestion de stock Lubumbashi",
+    "application de gestion boutique Congo",
+    "ERP CRM multi-succursales",
+    "gestion pharmacie RDC",
+    "gestion bar restaurant",
+    "crédit client relance WhatsApp",
+    "USD CDF",
+    "M-Pesa Airtel Money Orange Money",
+  ],
+  openGraph: {
+    type: "website",
+    locale: "fr_CD",
+    url: "/",
+    siteName: "VannyManager Pro",
+    title: TITLE,
+    description: DESCRIPTION,
+    images: [{ url: "/brand/og-vannymanager-pro.jpg", width: 1200, height: 630, alt: "VannyManager Pro — ERP, CRM, gestion multi-succursales" }],
   },
-  {
-    icon: Users,
-    title: "Équipes et rôles qui tiennent",
-    text: "Propriétaire, manager, caissier, comptable… chacun agit exactement là où il en a le droit, partout ailleurs il est bloqué.",
+  twitter: {
+    card: "summary_large_image",
+    title: TITLE,
+    description: DESCRIPTION,
+    images: ["/brand/og-vannymanager-pro.jpg"],
   },
-  {
-    icon: Banknote,
-    title: "USD et CDF, côte à côte",
-    text: "Deux devises gérées séparément, jamais converties silencieusement. Les prix restent ce que vous avez saisi.",
-  },
-  {
-    icon: Store,
-    title: "Multi-succursales, isolé",
-    text: "Une activité peut avoir plusieurs succursales. Un membre ne travaille que dans celles qui lui sont assignées.",
-  },
-  {
-    icon: KeyRound,
-    title: "Invitations qui fonctionnent",
-    text: "Vos collaborateurs rejoignent par invitation. Une invitation valide est une confiance — pas besoin d'email confirmé.",
-  },
-  {
-    icon: Check,
-    title: "Une promesse tenue : on n'invente rien",
-    text: "Chaque fonctionnalité affichée ici est réelle, déployée et testée. Tout ce qui n'est pas prêt est dit explicitement.",
-  },
-] as const;
-
-const STEPS = [
-  {
-    title: "Créez votre compte",
-    text: "Deux minutes : votre compte, votre activité, votre première succursale.",
-  },
-  {
-    title: "Invitez votre équipe",
-    text: "Invitations, rôles et succursales attribués — chacun rejoint dans son périmètre.",
-  },
-  {
-    title: "Pilotez au quotidien",
-    text: "Catalogue, stock, équipes, succursales : un contrôle total, revu à chaque connexion.",
-  },
-];
-
-const LIVE = [
-  "Organisation, succursales et membres — multi-tenant isolé en base (RLS)",
-  "Catalogue produits, catégories et stock, avec coûts et franchise",
-  "Invitations, rôles et permissions — l'invitation valide est une confiance",
-  "Tableau de bord admin complet : catalogue, stock, équipes, succursales, marque",
-  "Branding personnalisable : nom, logo et couleur de votre activité",
-  "Tarifs normalisés USD / CDF, jamais convertis silencieusement",
-  "Point de vente et caisses — USD et CDF séparés, jamais convertis",
-  "Transferts de stock inter-succursales (atomic, entre succursales)",
-  "Mode hors-ligne testé sur appareil Android : ventes en attente, synchronisées au rebond",
-];
-
-/**
- * ADR-0027 — Avis clients (illustratifs).
- * Portraits réalistes + témoignages vécus, pour donner vie au SaaS et
- * inspirer confiance aux premiers utilisateurs.
- */
-
-/** Citation principale — mise en avant pour capter l'attention. */
-const FEATURED = {
-  quote:
-    "VANNY m'a redonné le contrôle de mon commerce. Je ne gère plus dans le flou : je pilote avec clarté, et mon équipe avance avec moi.",
-  name: "Amélie Kafula",
-  role: "Boutique · Lunetterie",
 };
 
-const TESTIMONIALS = [
+const ACTIVITIES = [
+  { label: "Boutique", icon: Shirt, tone: "bg-[#6d28d9]" },
+  { label: "Bar · Restaurant", icon: Beer, tone: "bg-[#d97706]" },
+  { label: "Pharmacie", icon: Pill, tone: "bg-[#15803d]" },
+  { label: "Salon", icon: Scissors, tone: "bg-[#be185d]" },
+  { label: "Alimentation", icon: ShoppingBasket, tone: "bg-[#1d4ed8]" },
+] as const;
+
+const FEATURES = [
+  { icon: ShoppingCart, title: "Caisse rapide", text: "Vendez en quelques touches, reçu inclus. Une caisse par vendeur." },
+  { icon: Boxes, title: "Stock en temps réel", text: "Alertes de stock bas, lots et dates d’expiration." },
+  { icon: MessageCircle, title: "Crédits et relances", text: "Qui vous doit quoi, et relance WhatsApp en un clic." },
+  { icon: Landmark, title: "Coffre-fort", text: "Mettez de côté pour le loyer, les factures, l’impôt." },
+  { icon: Building2, title: "Multi-succursales", text: "Toutes vos boutiques sur un seul écran." },
+  { icon: Users, title: "Équipe et rôles", text: "Chaque employé voit seulement ce qu’il doit voir." },
+  { icon: Banknote, title: "USD et CDF", text: "Deux caisses séparées, jamais mélangées." },
+  { icon: WifiOff, title: "Hors ligne", text: "Vendez sans réseau, tout se synchronise au retour." },
+] as const;
+
+const PLANS = [
+  { name: "Solo", price: 5, scope: "1 activité", note: "Pour une boutique qui démarre." },
+  { name: "Duo", price: 10, scope: "2 activités", note: "Ex. boutique + bar, ou pharmacie + alimentation.", featured: true },
+  { name: "Illimité", price: 25, scope: "Activités illimitées", note: "Pour les groupes et réseaux de succursales." },
+] as const;
+
+const FAQ = [
   {
-    name: "Amélie Kafula",
-    role: "Boutique",
-    sector: "Lunetterie",
-    photo: "/testimonials/amelie-kafula.jpg",
-    rating: 5,
-    quote:
-      "Avant, je comptais à la main et je perdais des ventes sans m'en rendre compte. Avec VANNY, mon stock est en temps réel : je sais quoi commander, qui vend, et mon équipe avance sans que je ré-explique rien.",
+    q: "Qu’est-ce que VannyManager Pro ?",
+    a: "Un logiciel de gestion en ligne (ERP et CRM) pour les commerces de la RDC : caisse, stock, crédits clients, coffre-fort, équipes et plusieurs succursales, avec les prix en dollars (USD) et en francs congolais (CDF) gardés séparés.",
   },
   {
-    name: "Pierre Ndambe",
-    role: "Magasin",
-    sector: "Épicerie",
-    photo: "/testimonials/pierre-ndambe.jpg",
-    rating: 5,
-    quote:
-      "J'avais deux épiceries et je ne savais jamais vraiment où j'en étais. Aujourd'hui, je vois le stock de chaque succursale d'un seul regard — fini les mauvaises surprises, je pilote mon activité au jour le jour.",
+    q: "Combien coûte VannyManager Pro ?",
+    a: "Les 15 premiers jours sont gratuits, sans carte bancaire. Ensuite : 5 $ par mois pour 1 activité, 10 $ pour 2 activités et 25 $ pour des activités illimitées.",
   },
   {
-    name: "Grace Luluma",
-    role: "Salon de beauté",
-    sector: "Prestations",
-    photo: "/testimonials/grace-lumumba.jpg",
-    rating: 5,
-    quote:
-      "J'invite mes coiffeuses et je leur attribue leurs rôles en un clic — chacune voit seulement ce qui lui concerne. Mon salon est devenu plus serein, et nos clients le remarquent.",
+    q: "Comment payer l’abonnement ?",
+    a: "Directement dans l’application, page Abonnement : M-Pesa, Airtel Money, Orange Money ou carte bancaire. L’accès est prolongé automatiquement après le paiement.",
+  },
+  {
+    q: "Est-ce que ça marche sans internet ?",
+    a: "Oui. Les ventes faites sans réseau restent enregistrées sur le téléphone et sont envoyées automatiquement dès que la connexion revient.",
+  },
+  {
+    q: "Comment récupérer l’argent des clients qui achètent à crédit ?",
+    a: "Chaque crédit a une date d’échéance. Les retards apparaissent en rouge, vous recevez une alerte chaque jour, et le bouton « Relancer sur WhatsApp » ouvre un message poli déjà écrit. Les promesses de paiement et les versements partiels sont notés.",
+  },
+  {
+    q: "Faut-il un ordinateur ?",
+    a: "Non. Un téléphone Android, un iPhone, une tablette ou un ordinateur suffit. L’application s’installe sur l’écran d’accueil comme une application normale.",
+  },
+  {
+    q: "Mes données sont-elles protégées ?",
+    a: "Oui. Les données de chaque entreprise sont séparées dans la base de données : aucune autre entreprise ne peut les voir. Chaque employé n’accède qu’à sa boutique et à ses droits.",
+  },
+  {
+    q: "Pour quels commerces ?",
+    a: "Boutiques (habillement, accessoires), bars et restaurants, pharmacies, salons de coiffure et de beauté, alimentation et épiceries — et plusieurs activités dans la même entreprise.",
   },
 ] as const;
 
-/**
- * Chiffres de confiance — uniquement des faits vérifiables (pas de nombre de
- * clients ni de note inventés : interdit par la loi sur la publicité et
- * mauvais pour la confiance). À remplacer par les vrais chiffres plus tard.
- */
-const STATS = [
-  { value: "15 jours", label: "D’essai gratuit" },
-  { value: "5 $", label: "Par mois, pour commencer" },
-  { value: "2 min", label: "Pour être opérationnel" },
-  { value: "100%", label: "Données séparées par entreprise" },
-] as const;
+function siteOrigin(): string {
+  try {
+    return resolvePublicAppURL().replace(/\/$/, "");
+  } catch {
+    return "https://www.vannymanagerpro.space";
+  }
+}
 
-function Mockup() {
-  const members = [
-    { name: "Alice Mutombo", role: "Propriétaire", tone: "bg-primary-soft text-primary" },
-    { name: "Jean Kambala", role: "Manager", tone: "bg-surface-inset text-muted-foreground" },
-    { name: "Sara Ilunga", role: "Caissier", tone: "bg-surface-inset text-muted-foreground" },
-  ];
+function JsonLd() {
+  const origin = siteOrigin();
+  const data = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": `${origin}/#organization`,
+        name: "VannyManager Pro",
+        url: origin,
+        logo: `${origin}/brand/vanny-mark.webp`,
+        email: OFFICIAL_EMAIL,
+        telephone: OFFICIAL_WHATSAPP.replace(/\s/g, ""),
+        areaServed: { "@type": "Country", name: "République démocratique du Congo" },
+        contactPoint: [{ "@type": "ContactPoint", contactType: "customer support", telephone: OFFICIAL_WHATSAPP.replace(/\s/g, ""), email: OFFICIAL_EMAIL, availableLanguage: ["fr"] }],
+      },
+      {
+        "@type": "WebSite",
+        "@id": `${origin}/#website`,
+        url: origin,
+        name: "VannyManager Pro",
+        inLanguage: "fr",
+        publisher: { "@id": `${origin}/#organization` },
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${origin}/#app`,
+        name: "VannyManager Pro",
+        applicationCategory: "BusinessApplication",
+        applicationSubCategory: "Logiciel de caisse et de gestion de stock (ERP, CRM)",
+        operatingSystem: "Web, Android, iOS",
+        url: origin,
+        image: `${origin}/brand/og-vannymanager-pro.jpg`,
+        description: DESCRIPTION,
+        inLanguage: "fr",
+        publisher: { "@id": `${origin}/#organization` },
+        featureList: FEATURES.map((f) => `${f.title} : ${f.text}`),
+        offers: {
+          "@type": "AggregateOffer",
+          priceCurrency: "USD",
+          lowPrice: "5",
+          highPrice: "25",
+          offerCount: PLANS.length,
+          offers: PLANS.map((p) => ({ "@type": "Offer", name: p.name, price: String(p.price), priceCurrency: "USD", description: `${p.scope} — par mois, après 15 jours d’essai gratuit` })),
+        },
+      },
+      {
+        "@type": "FAQPage",
+        "@id": `${origin}/#faq`,
+        mainEntity: FAQ.map((f) => ({ "@type": "Question", name: f.q, acceptedAnswer: { "@type": "Answer", text: f.a } })),
+      },
+    ],
+  };
+  return <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(data).replace(/</g, "\\u003c") }} />;
+}
+
+function Brand({ small = false }: { small?: boolean }) {
   return (
-    <div className="relative" aria-hidden>
-      {/* halo décoratif */}
-      <div className="absolute -inset-6 -z-10 rounded-[2rem] bg-gradient-to-br from-primary-faint via-transparent to-primary-soft/60" />
-      <div className="overflow-hidden rounded-2xl border border-border bg-surface-raised shadow-float">
-        {/* barre de fenêtre */}
-        <div className="flex items-center gap-1.5 border-b border-border bg-surface px-4 py-2.5">
-          <span className="size-2.5 rounded-full bg-accent/70" />
-          <span className="size-2.5 rounded-full bg-warning/70" />
-          <span className="size-2.5 rounded-full bg-success/70" />
-          <span className="ml-3 text-xs font-medium text-muted-foreground">
-            app.vannymanager.cd/admin
-          </span>
-        </div>
-        <div className="space-y-4 p-4 sm:p-5">
-          {/* entête org */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <LogoMark className="size-8" />
-              <div>
-                <p className="text-sm font-bold leading-4">Lunetterie Alpha</p>
-                <div className="mt-1 flex gap-1.5">
-                  <span className="rounded-pill bg-primary-soft px-2 py-px text-[0.65rem] font-semibold text-primary">
-                    Boutique
-                  </span>
-                  <span className="rounded-pill bg-surface-inset px-2 py-px text-[0.65rem] font-semibold text-muted-foreground">
-                    USD
-                  </span>
-                </div>
-              </div>
-            </div>
-            <span className="flex size-8 items-center justify-center rounded-full bg-primary-soft text-[0.65rem] font-bold text-primary">
-              AM
-            </span>
-          </div>
-          {/* stats */}
-          <div className="grid grid-cols-3 gap-2.5">
-            {[
-              ["4", "Membres"],
-              ["2", "Succursales"],
-              ["1", "Invitation"],
-            ].map(([v, l]) => (
-              <div
-                key={l}
-                className="rounded-xl border border-border bg-surface p-3"
-              >
-                <p className="text-lg font-extrabold leading-5 tabular-nums">{v}</p>
-                <p className="text-[0.7rem] font-medium text-muted-foreground">{l}</p>
-              </div>
-            ))}
-          </div>
-          {/* membres */}
-          <div className="rounded-xl border border-border bg-surface p-3">
-            <p className="mb-2 text-[0.7rem] font-bold tracking-wide text-muted-foreground">
-              ÉQUIPE
-            </p>
-            <ul className="divide-y divide-border">
-              {members.map((m) => (
-                <li key={m.name} className="flex items-center justify-between py-2">
-                  <div className="flex items-center gap-2">
-                    <span className="flex size-6.5 items-center justify-center rounded-full bg-primary-soft text-[0.6rem] font-bold text-primary">
-                      {m.name.split(" ").map((p) => p[0]).join("")}
-                    </span>
-                    <span className="text-xs font-medium">{m.name}</span>
-                  </div>
-                  <span className={`rounded-pill px-2 py-px text-[0.65rem] font-semibold ${m.tone}`}>
-                    {m.role}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      </div>
-    </div>
+    <span className="flex items-center gap-2.5">
+      <Image src="/brand/vanny-mark.webp" alt="" width={small ? 32 : 40} height={small ? 32 : 40} className="rounded-xl" />
+      <span className={`font-extrabold tracking-tight text-white ${small ? "text-sm" : "text-base sm:text-lg"}`}>
+        VANNYMANAGER{" "}
+        <span className="rounded-md bg-gradient-to-b from-[#ffd34d] to-[#f0a500] px-1.5 py-px italic text-[#1a1033]">PRO</span>
+      </span>
+    </span>
   );
 }
 
+const ctaPrimary =
+  "group inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-[#ffd34d] to-[#f0a500] px-6 text-sm font-extrabold text-[#1a1033] shadow-[0_10px_30px_-10px_rgba(240,165,0,0.7)] transition-transform hover:-translate-y-0.5";
+
 export default function HomePage() {
+  const wa = whatsappLink(OFFICIAL_WHATSAPP, "Bonjour VannyManager Pro, j’ai une question.") ?? "#";
   return (
-    <div className="min-h-screen bg-background">
+    <div className="min-h-screen bg-[#0b0820] text-white">
+      <JsonLd />
       {/* Navigation */}
-      <header className="sticky top-0 z-40 border-b border-border bg-background/85 backdrop-blur">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-          <Logo />
-          <nav className="flex items-center gap-1 sm:gap-2">
-            <Link
-              href="/tarifs"
-              className="inline-flex min-h-10 items-center rounded-control px-3 text-sm font-semibold text-foreground hover:bg-surface"
-            >
-              Tarifs
-            </Link>
-            <Link
-              href="/auth"
-              className="hidden min-h-10 items-center rounded-control px-3 text-sm font-semibold text-foreground hover:bg-surface sm:inline-flex"
-            >
-              Se connecter
-            </Link>
-            <Link
-              href="/auth"
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-control bg-primary px-4 text-sm font-semibold text-white shadow-card transition-colors hover:bg-primary-hover"
-            >
-              Créer un compte
-              <ArrowRight className="size-4" aria-hidden />
-            </Link>
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0b0820]/85 backdrop-blur">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <Link href="/" aria-label="VannyManager Pro — accueil"><Brand /></Link>
+          <nav className="flex items-center gap-1 text-sm font-semibold" aria-label="Navigation principale">
+            <a href="#fonctionnalites" className="hidden min-h-10 items-center rounded-lg px-3 text-white/80 hover:text-white md:inline-flex">Fonctionnalités</a>
+            <a href="#tarifs" className="hidden min-h-10 items-center rounded-lg px-3 text-white/80 hover:text-white md:inline-flex">Tarifs</a>
+            <a href="#faq" className="hidden min-h-10 items-center rounded-lg px-3 text-white/80 hover:text-white md:inline-flex">Questions</a>
+            <Link href="/auth" className="inline-flex min-h-10 items-center rounded-lg px-3 text-white/90 hover:text-white">Se connecter</Link>
+            <Link href="/auth" className="hidden min-h-10 items-center rounded-lg bg-white/10 px-4 text-white ring-1 ring-white/20 hover:bg-white/15 sm:inline-flex">Essai gratuit</Link>
           </nav>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 sm:px-6">
-        {/* Hero — la réponse en 10 secondes */}
-        <section className="relative overflow-hidden py-14 md:py-20">
-          <div className="aurora" aria-hidden />
-          <div className="relative-z grid w-full items-center gap-10 md:grid-cols-2 md:gap-12">
-          <Reveal>
-            <span className="inline-flex items-center gap-1.5 rounded-pill border border-border bg-surface px-3 py-1 text-xs font-semibold text-muted-foreground">
-              <ShieldCheck className="size-3.5 text-primary" aria-hidden />
-              Le SaaS de gestion pour vos commerces — conçu pour la RDC
-            </span>
-            <h1 className="mt-5 font-display text-4xl font-extrabold leading-[1.08] tracking-tight sm:text-5xl">
-              Sachez enfin où vous en êtes :
-              <br />
-              <span className="text-primary">caisse, stock et bénéfice, en un seul espace.</span>
-            </h1>
-            <p className="mt-5 max-w-md text-base leading-7 text-muted-foreground">
-              VANNY réunit vos ventes, votre stock et votre équipe dans une seule
-              application. Une caisse par succursale, des prix en USD et en CDF
-              jamais mélangés, et chaque vendeur ne voit que ce qu’il doit voir.
-              15 jours gratuits pour essayer, puis à partir de 5 $ par mois.
-            </p>
-            <div className="mt-7 flex flex-wrap items-center gap-3">
-              <Link
-                href="/auth"
-                className="group inline-flex min-h-12 items-center gap-2 rounded-control bg-primary px-6 text-sm font-bold text-white shadow-pop transition-all duration-300 hover:-translate-y-0.5 hover:bg-primary-hover hover:shadow-float"
-              >
-                Essayer 15 jours gratuits
-                <ArrowRight className="size-4 transition-transform duration-300 group-hover:translate-x-1" aria-hidden />
-              </Link>
-              <Link
-                href="/tarifs"
-                className="inline-flex min-h-12 items-center rounded-control border border-border-strong bg-surface-raised px-6 text-sm font-bold text-foreground transition-all duration-300 hover:-translate-y-0.5 hover:bg-surface"
-              >
-                Voir les tarifs
-              </Link>
-            </div>
-            <p className="mt-7 text-xs font-medium text-muted-foreground">
-              Sans carte bancaire · Prêt en 2 minutes · Vos données sont cloisonnées :
-              aucune autre boutique ne peut les voir. Pharmacie · Bar · Restaurant ·
-              Salon · Boutique.
-            </p>
-          </Reveal>
-          <Reveal variant="fade" delay={0.15}>
-            <Mockup />
-          </Reveal>
-          </div>
-        </section>
-
-        {/* Chiffres de confiance */}
-        <section className="-mt-6 pb-4">
-          <Reveal>
-            <div className="grid grid-cols-2 gap-3 rounded-card border border-border bg-surface-raised p-5 shadow-card sm:grid-cols-4 sm:gap-4">
-              {STATS.map((s) => (
-                <div key={s.label} className="text-center">
-                  <p className="font-display text-2xl font-extrabold tracking-tight text-primary sm:text-3xl">
-                    {s.value}
-                  </p>
-                  <p className="mt-1 text-xs font-medium text-muted-foreground">
-                    {s.label}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </Reveal>
-        </section>
-
-        {/* Pourquoi nous choisir */}
-        <section className="pb-14 md:pb-20">
-          <div className="mb-8 max-w-xl">
-            <h2 className="font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
-              Pourquoi nous choisir
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              Le SaaS ne doit pas être une boîte noire. VANNY est pensé pour le
-              contrôle, la clarté et la confiance — pas seulement pour faire
-              fonctionner des tables.
-            </p>
-          </div>
-          <StaggerGroup className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {WHY.map((v) => (
-              <motion.div
-                key={v.title}
-                variants={CARD_HOVER}
-                whileHover="hover"
-                className="rounded-card border border-border bg-surface-raised p-5 shadow-card"
-              >
-                <span className="flex size-11 items-center justify-center rounded-control bg-primary-soft text-primary">
-                  <v.icon className="size-5.5" aria-hidden />
-                </span>
-                <h3 className="mt-4 font-bold tracking-tight">{v.title}</h3>
-                <p className="mt-1.5 text-sm leading-6 text-muted-foreground">{v.text}</p>
-              </motion.div>
-            ))}
-          </StaggerGroup>
-        </section>
-
-        {/* Optimisé par activité */}
-        <section className="border-y border-border bg-surface py-14 md:py-16">
-          <div className="mb-8 max-w-xl">
-            <h2 className="font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
-              Une plateforme optimisée selon votre activité
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              Chaque métier a ses besoins. VANNY structure votre activité dès le
-              départ, avec les modules adaptés à ce que vous faites chaque jour.
-            </p>
-          </div>
-          <StaggerGroup className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {SECTORS.map((s) => (
-              <motion.div
-                key={s.id}
-                variants={CARD_HOVER}
-                whileHover="hover"
-                className="rounded-card border border-border bg-surface-raised p-5 shadow-card"
-              >
-                <span className="flex size-11 items-center justify-center rounded-control bg-primary-soft text-primary">
-                  <s.icon className="size-5.5" aria-hidden />
-                </span>
-                <h3 className="mt-4 font-bold tracking-tight">{s.label}</h3>
-                <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
-                  {s.promise}
-                </p>
-              </motion.div>
-            ))}
-          </StaggerGroup>
-        </section>
-
-        {/* Avis clients — confiance et premiers utilisateurs */}
-        <section className="py-14 md:py-20">
-          <Reveal>
-            <div className="mx-auto mb-10 max-w-xl text-center">
-              <span className="inline-flex items-center gap-1.5 rounded-pill border border-border bg-surface px-3 py-1 text-xs font-semibold text-muted-foreground">
-                <Star className="size-3.5 text-warning" aria-hidden />
-                Avis clients
-              </span>
-              <h2 className="mt-5 font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
-                Ils gèrent déjà leur activité avec VANNY
-              </h2>
-              <p className="mt-3 text-sm leading-6 text-muted-foreground">
-                Des entrepreneurs comme vous, sur tous les métiers, qui retrouvent
-                le contrôle de leur activité dès les premiers jours.
+      <main>
+        {/* 1 — HERO : tout l’essentiel au-dessus de la ligne de flottaison */}
+        <section className="relative overflow-hidden">
+          <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(60%_60%_at_15%_10%,rgba(124,58,237,0.45),transparent_60%),radial-gradient(40%_50%_at_90%_80%,rgba(240,165,0,0.18),transparent_70%)]" />
+          <div className="relative mx-auto grid max-w-6xl items-center gap-8 px-4 py-10 sm:px-6 md:grid-cols-[1.1fr_1fr] md:py-12">
+            <div>
+              <p className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1 text-[0.7rem] font-bold tracking-[0.14em] text-white/80">
+                ERP <span className="size-1 rounded-full bg-[#a78bfa]" /> CRM <span className="size-1 rounded-full bg-[#a78bfa]" /> GESTION MULTI-SUCCURSALES
               </p>
-            </div>
-          </Reveal>
-
-          {/* Citation principale — captivante */}
-          <Reveal delay={0.12}>
-            <figure className="mx-auto mb-10 max-w-3xl text-center">
-              <span className="font-display text-7xl leading-[0.5] text-primary-soft" aria-hidden>
-                «
-              </span>
-              <blockquote className="-mt-6 font-display text-lg font-extrabold leading-snug tracking-tight text-foreground sm:text-xl">
-                {FEATURED.quote}
-              </blockquote>
-              <figcaption className="mt-5 text-sm font-semibold text-muted-foreground">
-                — {FEATURED.name}, {FEATURED.role}
-              </figcaption>
-            </figure>
-          </Reveal>
-
-          <StaggerGroup className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {TESTIMONIALS.map((t) => (
-              <motion.figure
-                key={t.name}
-                variants={CARD_HOVER}
-                whileHover="hover"
-                className="flex flex-col rounded-card border border-border bg-surface-raised p-5 shadow-card"
-              >
-                <div className="flex items-center gap-1" aria-label={`${t.rating} sur 5`}>
-                  {Array.from({ length: t.rating }).map((_, i) => (
-                    <Star key={i} className="size-4 fill-warning text-warning" aria-hidden />
-                  ))}
-                </div>
-                <blockquote className="relative mt-4 flex-1 border-l-2 border-primary-soft pl-4 text-sm leading-6 text-foreground">
-                  {t.quote}
-                </blockquote>
-                <figcaption className="mt-5 flex items-center gap-3 border-t border-border pt-4">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={t.photo}
-                    alt={t.name}
-                    className="size-12 shrink-0 rounded-full object-cover"
-                  />
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-bold">{t.name}</p>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {t.role} · {t.sector}
-                    </p>
-                  </div>
-                </figcaption>
-              </motion.figure>
-            ))}
-          </StaggerGroup>
-        </section>
-
-        {/* Comment ça marche */}
-        <section className="py-14 md:py-16">
-          <div className="mb-8 max-w-xl">
-            <h2 className="font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
-              Opérationnel en trois étapes
-            </h2>
-          </div>
-          <StaggerGroup className="grid gap-4 md:grid-cols-3">
-            {STEPS.map((s, i) => (
-              <motion.li
-                key={s.title}
-                variants={CARD_HOVER}
-                whileHover="hover"
-                className="rounded-card border border-border bg-surface-raised p-5 shadow-card"
-              >
-                <span className="flex size-9 items-center justify-center rounded-full bg-primary text-sm font-extrabold text-white">
-                  {i + 1}
-                </span>
-                <h3 className="mt-4 font-bold tracking-tight">{s.title}</h3>
-                <p className="mt-1.5 text-sm leading-6 text-muted-foreground">{s.text}</p>
-              </motion.li>
-            ))}
-          </StaggerGroup>
-        </section>
-
-        {/* Statut honnête */}
-        <section className="border-t border-border bg-surface py-14 md:py-16">
-          <div className="grid gap-4 md:grid-cols-2">
-            <Reveal className="rounded-card border border-border bg-surface-raised p-5 shadow-card transition-all duration-300 hover:-translate-y-1 hover:shadow-float">
-              <div className="mb-4 flex items-center gap-2.5">
-                <span className="flex size-9 items-center justify-center rounded-control bg-success-soft text-success">
-                  <KeyRound className="size-4.5" aria-hidden />
-                </span>
-                <h2 className="font-bold tracking-tight">Déjà opérationnel</h2>
+              <h1 className="mt-4 text-[2rem] font-extrabold leading-[1.08] tracking-tight sm:text-5xl">
+                Votre commerce, sous contrôle,{" "}
+                <span className="bg-gradient-to-r from-[#ffd34d] to-[#f0a500] bg-clip-text text-transparent">depuis votre téléphone.</span>
+              </h1>
+              <p className="mt-4 max-w-xl text-base leading-7 text-white/75">
+                Caisse, stock, crédits clients, coffre-fort et équipes — pour une ou plusieurs boutiques en RDC.
+                Dollars et francs congolais toujours séparés. Même sans réseau.
+              </p>
+              <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+                <Link href="/auth" className={ctaPrimary}>
+                  Essayer gratuitement 15 jours
+                  <ArrowRight className="size-4 transition-transform group-hover:translate-x-1" aria-hidden />
+                </Link>
+                <a href={wa} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/5 px-6 text-sm font-bold text-white hover:bg-white/10">
+                  <MessageCircle className="size-4 text-[#25d366]" aria-hidden /> Parler sur WhatsApp
+                </a>
               </div>
-              <ul className="space-y-2.5">
-                {LIVE.map((item) => (
-                  <li
-                    key={item}
-                    className="flex items-start gap-2.5 text-sm leading-6 text-foreground"
-                  >
-                    <Check className="mt-1 size-4 shrink-0 text-success" aria-hidden />
-                    {item}
+              <ul className="mt-5 flex flex-wrap gap-x-4 gap-y-1.5 text-xs font-medium text-white/70">
+                {["Sans carte bancaire", "Puis dès 5 $/mois", "M-Pesa · Airtel Money · Orange Money"].map((t) => (
+                  <li key={t} className="flex items-center gap-1.5"><Check className="size-3.5 text-[#ffd34d]" aria-hidden />{t}</li>
+                ))}
+              </ul>
+              <ul className="mt-6 flex flex-wrap gap-2" aria-label="Activités prises en charge">
+                {ACTIVITIES.map((a) => (
+                  <li key={a.label} className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 py-1.5 pl-1.5 pr-3 text-xs font-semibold">
+                    <span className={`flex size-7 items-center justify-center rounded-lg ${a.tone}`}><a.icon className="size-4" aria-hidden /></span>
+                    {a.label}
                   </li>
                 ))}
               </ul>
-            </Reveal>
+            </div>
+
+            {/* Photos : une seule sur mobile (moins de défilement), trois en éventail sur grand écran */}
+            <div className="relative mx-auto h-[300px] w-full max-w-md sm:h-[420px] md:h-[520px]">
+              <figure className="absolute left-0 top-10 hidden h-[78%] w-[46%] -rotate-6 overflow-hidden rounded-3xl border border-white/15 shadow-2xl md:block">
+                <Image src="/brand/caissiere-point-de-vente.webp" alt="Caissière encaissant une vente sur la tablette VannyManager Pro, reçu imprimé" fill sizes="(min-width: 768px) 220px, 0px" className="object-cover" />
+              </figure>
+              <figure className="absolute right-0 top-10 hidden h-[78%] w-[46%] rotate-6 overflow-hidden rounded-3xl border border-white/15 shadow-2xl md:block">
+                <Image src="/brand/gerante-multi-succursales.webp" alt="Gérante consultant les ventes de toutes ses succursales sur une tablette" fill sizes="(min-width: 768px) 220px, 0px" className="object-cover" />
+              </figure>
+              <figure className="absolute inset-x-[12%] top-0 h-full overflow-hidden rounded-3xl border border-[#a78bfa]/40 shadow-[0_30px_80px_-20px_rgba(124,58,237,0.6)] md:inset-x-[22%]">
+                <Image src="/brand/commercant-tableau-de-bord.webp" alt="Commerçant montrant le tableau de bord VannyManager Pro sur son téléphone : ventes du jour, stock, créances clients" fill priority sizes="(min-width: 768px) 260px, 80vw" className="object-cover object-[50%_25%]" />
+              </figure>
+            </div>
           </div>
         </section>
 
-        {/* CTA final */}
-        <section className="pb-16 md:pb-20">
-          <Reveal className="overflow-hidden rounded-card border border-border bg-gradient-to-br from-primary-faint via-background to-primary-soft/70 p-8 text-center shadow-card sm:p-12">
-            <h2 className="font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
-              Prêt à gérer votre activité proprement ?
-            </h2>
-            <p className="mx-auto mt-3 max-w-md text-sm leading-6 text-muted-foreground">
-              Créez votre organisation maintenant. Vos équipes rejoignent par
-              invitation, chacune dans son périmètre. Et à chaque reconnexion,
-              vous retombez sur votre tableau de bord — pas sur une création.
-            </p>
-            <Link
-              href="/auth"
-              className="mt-7 inline-flex min-h-12 items-center gap-2 rounded-control bg-primary px-7 text-sm font-bold text-white shadow-pop transition-colors hover:bg-primary-hover"
-            >
-              Créer mon compte
-              <ArrowRight className="size-4" aria-hidden />
-            </Link>
-          </Reveal>
+        {/* 2 — FONCTIONNALITÉS : une grille compacte, lisible d’un coup d’œil */}
+        <section id="fonctionnalites" className="scroll-mt-16 border-t border-white/10 bg-[#120c2e]">
+          <div className="mx-auto max-w-6xl px-4 py-12 sm:px-6">
+            <div className="flex flex-col justify-between gap-2 md:flex-row md:items-end">
+              <h2 className="text-2xl font-extrabold tracking-tight sm:text-3xl">Tout votre commerce dans une seule application</h2>
+              <p className="text-sm text-white/65">Prêt en 2 minutes · Aucune installation compliquée</p>
+            </div>
+            <ul className="mt-7 grid grid-cols-2 gap-3 lg:grid-cols-4">
+              {FEATURES.map((f) => (
+                <li key={f.title} className="rounded-2xl border border-white/10 bg-white/[0.04] p-4 transition-colors hover:border-[#a78bfa]/50">
+                  <span className="flex size-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#7c3aed] to-[#5b21b6]"><f.icon className="size-5" aria-hidden /></span>
+                  <h3 className="mt-3 text-sm font-bold sm:text-base">{f.title}</h3>
+                  <p className="mt-1 text-xs leading-5 text-white/65 sm:text-sm">{f.text}</p>
+                </li>
+              ))}
+            </ul>
+            <ol className="mt-6 grid gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4 text-sm sm:grid-cols-3">
+              {[
+                ["Créez votre compte", "Avec votre e-mail ou votre numéro de téléphone."],
+                ["Ajoutez vos produits", "Avec leurs prix en USD et/ou en CDF."],
+                ["Vendez", "Invitez vos vendeurs : chacun sa caisse, sa boutique."],
+              ].map(([t, d], i) => (
+                <li key={t} className="flex items-start gap-3">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-[#ffd34d] text-xs font-extrabold text-[#1a1033]">{i + 1}</span>
+                  <span><b className="block">{t}</b><span className="text-white/65">{d}</span></span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </section>
+
+        {/* 3 — TARIFS */}
+        <section id="tarifs" className="scroll-mt-16 border-t border-white/10">
+          <div className="mx-auto max-w-6xl px-4 py-12 sm:px-6">
+            <div className="flex flex-col justify-between gap-2 md:flex-row md:items-end">
+              <h2 className="text-2xl font-extrabold tracking-tight sm:text-3xl">Des prix simples. 15 jours gratuits.</h2>
+              <p className="flex flex-wrap items-center gap-1.5 text-sm text-white/65"><Smartphone className="size-4" aria-hidden /> Payez par M-Pesa, Airtel Money, Orange Money ou carte</p>
+            </div>
+            <ul className="mt-7 grid gap-3 md:grid-cols-3">
+              {PLANS.map((p) => (
+                <li key={p.name} className={`relative rounded-2xl border p-5 ${"featured" in p ? "border-[#ffd34d]/60 bg-gradient-to-b from-[#2a1760] to-[#160f38]" : "border-white/10 bg-white/[0.04]"}`}>
+                  {"featured" in p ? <span className="absolute -top-3 left-5 rounded-full bg-[#ffd34d] px-2.5 py-0.5 text-[0.7rem] font-extrabold text-[#1a1033]">Recommandé</span> : null}
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h3 className="text-lg font-extrabold">{p.name}</h3>
+                    <p><span className="text-3xl font-extrabold">{p.price} $</span><span className="text-sm text-white/60"> /mois</span></p>
+                  </div>
+                  <p className="mt-1 flex items-center gap-1.5 text-sm font-semibold text-[#ffd34d]"><BadgeCheck className="size-4" aria-hidden />{p.scope}</p>
+                  <p className="mt-1 text-sm text-white/65">{p.note}</p>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-5 flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
+              <p className="text-xs text-white/60">Toutes les fonctionnalités dans chaque formule ; seul le nombre d’utilisateurs change. Sans engagement.</p>
+              <Link href="/tarifs" className="inline-flex items-center gap-1 text-sm font-bold text-[#ffd34d] hover:underline">Détail des formules <ArrowRight className="size-4" aria-hidden /></Link>
+            </div>
+          </div>
+        </section>
+
+        {/* 4 — FAQ + appel final (questions repliées : pas de défilement inutile) */}
+        <section id="faq" className="scroll-mt-16 border-t border-white/10 bg-[#120c2e]">
+          <div className="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:px-6 lg:grid-cols-[1.4fr_1fr]">
+            <div>
+              <h2 className="text-2xl font-extrabold tracking-tight sm:text-3xl">Questions fréquentes</h2>
+              <div className="mt-5 divide-y divide-white/10 rounded-2xl border border-white/10 bg-white/[0.03]">
+                {FAQ.map((f) => (
+                  <details key={f.q} className="group px-4">
+                    <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 py-3 text-sm font-semibold sm:text-base [&::-webkit-details-marker]:hidden">
+                      <h3>{f.q}</h3>
+                      <ChevronDown className="size-4 shrink-0 text-white/60 transition-transform group-open:rotate-180" aria-hidden />
+                    </summary>
+                    <p className="pb-4 text-sm leading-6 text-white/70">{f.a}</p>
+                  </details>
+                ))}
+              </div>
+            </div>
+            <aside className="flex flex-col justify-center rounded-3xl border border-[#a78bfa]/30 bg-gradient-to-br from-[#3b1d8f] via-[#1f1350] to-[#120c2e] p-6 sm:p-8">
+              <BellRing className="size-8 text-[#ffd34d]" aria-hidden />
+              <p className="mt-4 text-2xl font-extrabold leading-tight">Commencez aujourd’hui, payez seulement si ça vous plaît.</p>
+              <p className="mt-2 text-sm text-white/70">15 jours d’essai complet. Une question ? Nous répondons sur WhatsApp.</p>
+              <Link href="/auth" className={`${ctaPrimary} mt-6`}>Créer mon compte gratuit <ArrowRight className="size-4" aria-hidden /></Link>
+              <a href={wa} target="_blank" rel="noopener noreferrer" className="mt-3 text-center text-sm font-semibold text-white/80 hover:text-white">WhatsApp {OFFICIAL_WHATSAPP}</a>
+            </aside>
+          </div>
         </section>
       </main>
 
-      <footer className="border-t border-border bg-surface">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-4 py-6 sm:flex-row sm:px-6">
-          <Logo compact />
-          <p className="text-xs text-muted-foreground">
-            Nous n’affichons jamais une fonctionnalité qui n’existe pas.
-          </p>
-          <nav className="flex flex-wrap justify-center gap-4 text-xs text-muted-foreground">
-            <Link href="/tarifs" className="underline">Tarifs</Link>
-            <a href={whatsappLink(OFFICIAL_WHATSAPP, "Bonjour VANNY") ?? "#"} target="_blank" rel="noreferrer" className="underline">
-              WhatsApp {OFFICIAL_WHATSAPP}
-            </a>
-            <a href={`mailto:${OFFICIAL_EMAIL}`} className="underline">{OFFICIAL_EMAIL}</a>
-            <Link href="/conditions" className="underline">Conditions d’utilisation</Link>
-            <Link href="/confidentialite" className="underline">Confidentialité</Link>
+      <footer className="border-t border-white/10">
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-4 py-6 text-xs text-white/60 sm:flex-row sm:px-6">
+          <Brand small />
+          <p>© {YEAR} VannyManager Pro · Fait pour les commerçants de la RDC</p>
+          <nav className="flex flex-wrap justify-center gap-4" aria-label="Liens légaux">
+            <Link href="/tarifs" className="hover:text-white">Tarifs</Link>
+            <a href={`mailto:${OFFICIAL_EMAIL}`} className="hover:text-white">{OFFICIAL_EMAIL}</a>
+            <Link href="/conditions" className="hover:text-white">Conditions</Link>
+            <Link href="/confidentialite" className="hover:text-white">Confidentialité</Link>
           </nav>
         </div>
       </footer>

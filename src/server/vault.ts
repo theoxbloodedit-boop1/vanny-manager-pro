@@ -22,6 +22,7 @@ import * as z from "zod";
 import { withTenantDb } from "../db/tenant";
 import { vaultEntries, vaultObligations } from "../db/schema/vault";
 import { organizations } from "../db/schema/org";
+import { activityLog } from "../db/schema/sections";
 import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
@@ -35,6 +36,8 @@ const obligationBody = z.object({
   currency: currencyEnum,
   dueAt: z.string().datetime().nullable().optional(),
   note: z.string().max(200).nullable().optional(),
+  /** 0028 — recreate it for next month once fully paid (rent, salaries…). */
+  repeatMonthly: z.boolean().optional(),
 });
 
 const depositBody = z.object({
@@ -69,6 +72,7 @@ export interface Obligation {
   dueAt: string | null;
   paidMinor: number;
   status: string;
+  repeatMonthly: boolean;
   note: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -133,12 +137,19 @@ export async function getVault(headers: Headers) {
           dueAt: vaultObligations.dueAt,
           paidMinor: vaultObligations.paidMinor,
           status: vaultObligations.status,
+          repeatMonthly: vaultObligations.repeatMonthly,
           note: vaultObligations.note,
           createdAt: vaultObligations.createdAt,
           updatedAt: vaultObligations.updatedAt,
         })
         .from(vaultObligations)
-        .orderBy(desc(vaultObligations.dueAt)),
+        // Unpaid first, the most urgent on top; paid ones (history) after.
+        .orderBy(
+          sql`case when ${vaultObligations.status} = 'paid' then 1 else 0 end`,
+          sql`${vaultObligations.dueAt} asc nulls last`,
+          desc(vaultObligations.updatedAt),
+        )
+        .limit(200),
       db
         .select({
           goalUsdMinor: organizations.vaultGoalUsdMinor,
@@ -249,6 +260,7 @@ export async function createObligation(headers: Headers, raw: unknown) {
         currency: body.currency,
         dueAt,
         note: body.note ?? null,
+        repeatMonthly: body.repeatMonthly ?? false,
         createdBy: userId,
       })
       .returning({ id: vaultObligations.id });
@@ -268,27 +280,88 @@ export async function settleObligation(headers: Headers, obligationId: string) {
         status: "paid",
         updatedAt: new Date(),
       })
-      .where(and(eq(vaultObligations.id, obligationId), eq(vaultObligations.orgId, orgId)))
+      .where(and(eq(vaultObligations.id, obligationId), eq(vaultObligations.orgId, orgId), sql`${vaultObligations.status} <> 'paid'`))
       .returning({ id: vaultObligations.id });
     if (rows.length === 0) {
-      throw new ApiError(404, "NOT_FOUND", "Obligation introuvable.");
+      throw new ApiError(404, "NOT_FOUND", "Obligation introuvable ou déjà payée.");
     }
-    return { id: rows[0]?.id };
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Obligation marquée payée hors coffre", detail: { obligationId } });
+    const next = await createNextMonthly(db, orgId, userId, obligationId);
+    return { id: rows[0]?.id, nextId: next };
   });
 }
 
-/** Delete an obligation (only if not paid). */
+/**
+ * Monthly obligations (rent, salaries…): once fully paid, prepare next
+ * month's copy so the owner never forgets it. Idempotent per period.
+ */
+async function createNextMonthly(
+  db: import("../db/tenant").TenantDb,
+  orgId: string,
+  userId: string,
+  obligationId: string,
+): Promise<string | null> {
+  const [ob] = await db
+    .select()
+    .from(vaultObligations)
+    .where(and(eq(vaultObligations.id, obligationId), eq(vaultObligations.orgId, orgId)))
+    .limit(1);
+  if (!ob || !ob.repeatMonthly || ob.status !== "paid") return null;
+  const base = ob.dueAt ?? new Date();
+  const next = new Date(base);
+  const day = next.getUTCDate();
+  next.setUTCDate(1);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  const lastDay = new Date(Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0)).getUTCDate();
+  next.setUTCDate(Math.min(day, lastDay));
+  // Already prepared (double click, replay)? Same title + same due date.
+  const existing = await db
+    .select({ id: vaultObligations.id })
+    .from(vaultObligations)
+    .where(and(
+      eq(vaultObligations.orgId, orgId),
+      eq(vaultObligations.title, ob.title),
+      eq(vaultObligations.dueAt, next),
+    ))
+    .limit(1);
+  if (existing[0]) return existing[0].id;
+  const rows = await db
+    .insert(vaultObligations)
+    .values({
+      orgId,
+      title: ob.title,
+      kind: ob.kind,
+      amountMinor: ob.amountMinor,
+      currency: ob.currency,
+      dueAt: next,
+      note: ob.note,
+      repeatMonthly: true,
+      createdBy: userId,
+    })
+    .returning({ id: vaultObligations.id });
+  return rows[0]?.id ?? null;
+}
+
+/** Delete an obligation (only if nothing was paid on it: history stays intact). */
 export async function deleteObligation(headers: Headers, obligationId: string) {
   const { userId, orgId } = await requireActiveOrg(headers);
   return withTenantDb(orgId, async (db) => {
     await authorize(db, { userId, permission: "vault.manage" });
+    const [ob] = await db
+      .select({ paidMinor: vaultObligations.paidMinor, title: vaultObligations.title })
+      .from(vaultObligations)
+      .where(and(eq(vaultObligations.id, obligationId), eq(vaultObligations.orgId, orgId)))
+      .limit(1)
+      .for("update");
+    if (!ob) throw new ApiError(404, "NOT_FOUND", "Obligation introuvable.");
+    if (ob.paidMinor > 0) {
+      throw new ApiError(409, "OBLIGATION_HAS_PAYMENTS", "Des paiements existent déjà sur cette obligation : elle ne peut plus être supprimée (historique protégé).");
+    }
     const rows = await db
       .delete(vaultObligations)
       .where(and(eq(vaultObligations.id, obligationId), eq(vaultObligations.orgId, orgId)))
       .returning({ id: vaultObligations.id });
-    if (rows.length === 0) {
-      throw new ApiError(404, "NOT_FOUND", "Obligation introuvable.");
-    }
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Obligation supprimée", detail: { obligationId, title: ob.title } });
     return { id: rows[0]?.id };
   });
 }
@@ -310,6 +383,7 @@ export async function depositToVault(headers: Headers, raw: unknown) {
         createdBy: userId,
       })
       .returning({ id: vaultEntries.id });
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Dépôt au coffre", detail: { entryId: rows[0]?.id, amountMinor: body.amountMinor, currency: body.currency } });
     return { id: rows[0]?.id };
   });
 }
@@ -343,6 +417,7 @@ export async function withdrawFromVault(headers: Headers, raw: unknown) {
         createdBy: userId,
       })
       .returning({ id: vaultEntries.id });
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Retrait du coffre", detail: { entryId: rows[0]?.id, amountMinor: body.amountMinor, currency: body.currency, note: body.note ?? null } });
     return { id: rows[0]?.id };
   });
 }
@@ -427,6 +502,8 @@ export async function payObligation(headers: Headers, raw: unknown) {
       })
       .where(and(eq(vaultObligations.id, ob.id), eq(vaultObligations.orgId, orgId)));
 
-    return { id: ob.id, paidMinor: newPaid, amountMinor: ob.amountMinor, status: newPaid >= ob.amountMinor ? "paid" : "open" };
+    await db.insert(activityLog).values({ orgId, actorId: userId, action: "Paiement depuis le coffre", detail: { obligationId: ob.id, amountMinor: payAmount, currency: ob.currency } });
+    const nextId = newPaid >= ob.amountMinor ? await createNextMonthly(db, orgId, userId, ob.id) : null;
+    return { id: ob.id, paidMinor: newPaid, amountMinor: ob.amountMinor, status: newPaid >= ob.amountMinor ? "paid" : "open", nextId };
   });
 }

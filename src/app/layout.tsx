@@ -50,22 +50,22 @@ export const metadata: Metadata = {
   creator: "VANNY",
   icons: {
     icon: "/icons/icon-192.png",
-    apple: "/icons/icon-192.png",
+    apple: "/brand/apple-touch-icon.png",
   },
   openGraph: {
     type: "website",
-    locale: "fr_FR",
-    url: process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000",
+    locale: "fr_CD",
+    url: "/",
     siteName: "VANNY MANAGER PRO",
     title: "VANNY MANAGER PRO — Gérez votre activité, proprement",
     description:
       "Le SaaS de gestion pour vos commerces : catalogue, stock, équipes et succursales dans un seul espace. Conçu pour la RDC.",
     images: [
       {
-        url: "/icons/icon-192.png",
-        width: 192,
-        height: 192,
-        alt: "VANNY MANAGER PRO",
+        url: "/brand/og-vannymanager-pro.jpg",
+        width: 1200,
+        height: 630,
+        alt: "VannyManager Pro — ERP, CRM, gestion multi-succursales",
       },
     ],
   },
@@ -74,7 +74,7 @@ export const metadata: Metadata = {
     title: "VANNY MANAGER PRO — Gérez votre activité, proprement",
     description:
       "Catalogue, stock, équipes et succursales dans un seul espace. Conçu pour les entrepreneurs africains.",
-    images: ["/icons/icon-192.png"],
+    images: ["/brand/og-vannymanager-pro.jpg"],
   },
 };
 

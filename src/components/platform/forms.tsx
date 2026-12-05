@@ -127,7 +127,6 @@ export function PaymentForm({
             <option value="pro">Solo (1 activité)</option>
             <option value="duo">Duo (2 activités)</option>
             <option value="enterprise">Illimité</option>
-            <option value="free">Gratuit</option>
           </select>
         </FormField>
       </div>
@@ -249,7 +248,7 @@ export function SubscriptionForm({
       <div className="grid grid-cols-2 gap-2">
         <FormField label="Plan">
           <select className={inputCls} value={plan} onChange={(e) => setPlan(e.target.value)}>
-            <option value="free">Gratuit</option>
+            {plan === "free" ? <option value="free">Gratuit (ancien plan)</option> : null}
             <option value="pro">Solo (1 activité)</option>
             <option value="duo">Duo (2 activités)</option>
             <option value="enterprise">Illimité</option>
@@ -597,6 +596,8 @@ const PLAN_ROWS = [
   ["duo", "Duo (2 activités)"],
   ["enterprise", "Illimité"],
 ] as const;
+/** The Free plan is retired from the offer (15-day trial, then paid): hidden here, values kept as-is. */
+const VISIBLE_PLAN_ROWS = PLAN_ROWS.filter(([k]) => k !== "free");
 
 export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDone: () => void }) {
   const [f, setF] = useState(() => ({
@@ -684,7 +685,7 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {PLAN_ROWS.map(([k, label]) => (
+              {VISIBLE_PLAN_ROWS.map(([k, label]) => (
                 <tr key={k}>
                   <td className="px-3 py-2 font-semibold text-slate-800">{label}</td>
                   <td className="px-3 py-2">
@@ -733,7 +734,7 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
         </FormField>
         <FormField label="Plan pendant l’essai">
           <select className={inputCls} value={f.trialPlan} onChange={(e) => set({ trialPlan: e.target.value as CrmSettings["trialPlan"] })}>
-            {PLAN_ROWS.map(([k, l]) => (
+            {VISIBLE_PLAN_ROWS.concat(f.trialPlan === "free" ? [PLAN_ROWS[0]] : []).map(([k, l]) => (
               <option key={k} value={k}>
                 {l}
               </option>

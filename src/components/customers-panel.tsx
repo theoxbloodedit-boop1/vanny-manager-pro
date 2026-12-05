@@ -6,6 +6,8 @@ import { Banknote, Phone, Search, UserRoundPlus, Users } from "lucide-react";
 import { formatMinor, type Currency } from "@/lib/money";
 import { parseMajorAmount } from "@/lib/receivables";
 import { ApiErrorText, Avatar, Button, Card, EmptyState, Field, Input, Spinner } from "@/components/ui";
+import { creditStatus } from "@/lib/receivables";
+import { CreditFollowUp, CreditSummary } from "@/components/credit-follow-up";
 
 interface Customer {
   id: string;
@@ -26,8 +28,17 @@ async function getCustomers(): Promise<Customer[]> {
 
 interface BranchOption { id: string; name: string }
 interface ReceivableRow {
-  saleId: string; customerId: string; customerName: string; branchId: string;
+  saleId: string; customerId: string; customerName: string; customerPhone: string | null; branchId: string;
   currency: Currency; dueMinor: number; paidMinor: number; createdAt: string;
+  dueOn: string; saleDate: string; today: string; reminderCount: number;
+  lastReminderAt: string | null; lastReminderChannel: string | null; promisedOn: string | null;
+}
+
+async function getCreditTerm(): Promise<{ days: number }> {
+  const res = await fetch("/api/receivables/settings", { cache: "no-store" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || "Impossible de charger le délai de crédit.");
+  return body as { days: number };
 }
 
 async function getBranches(): Promise<BranchOption[]> {
@@ -55,12 +66,33 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
   const [settlementMethods, setSettlementMethods] = useState<Record<string, "cash" | "card" | "transfer">>({});
   const idempotencyKeys = useRef(new Map<string, { fingerprint: string; key: string }>());
   const [settlementNotice, setSettlementNotice] = useState("");
+  const [onlyLate, setOnlyLate] = useState(false);
+  const [termDraft, setTermDraft] = useState("");
   const branchesQuery = useQuery({ queryKey: ["branches"], queryFn: getBranches });
   const activeBranchId = branchId || branchesQuery.data?.[0]?.id || "";
   const receivablesQuery = useQuery({
     queryKey: ["receivables", activeBranchId], queryFn: () => getReceivables(activeBranchId), enabled: Boolean(activeBranchId),
   });
   const query = useQuery({ queryKey: ["customers"], queryFn: getCustomers });
+  const canEditTerm = permissions.includes("org.settings.manage");
+  const termQuery = useQuery({ queryKey: ["credit-term"], queryFn: getCreditTerm, enabled: permissions.includes("sales.credit") });
+  const saveTerm = useMutation({
+    mutationFn: async (days: number) => {
+      const res = await fetch("/api/receivables/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ days }) });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.message || "Impossible d’enregistrer le délai.");
+      return body;
+    },
+    onSuccess: async () => {
+      setTermDraft("");
+      await Promise.all([qc.invalidateQueries({ queryKey: ["credit-term"] }), qc.invalidateQueries({ queryKey: ["receivables", activeBranchId] })]);
+    },
+  });
+  const shopName = branchesQuery.data?.find((b) => b.id === activeBranchId)?.name ?? "votre boutique";
+  const receivableRows = receivablesQuery.data ?? [];
+  const shownReceivables = onlyLate
+    ? receivableRows.filter((r) => { const st = creditStatus(r.dueOn, r.today, r.promisedOn).status; return st === "late" || st === "broken"; })
+    : receivableRows;
   const canManage = permissions.includes("customers.manage");
   const visible = useMemo(() => (query.data ?? []).filter((c) =>
     `${c.name} ${c.phone ?? ""}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()),
@@ -141,7 +173,7 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
             </li>)}
           </ul>}
       </Card>
-      {permissions.includes("sales.credit") ? <Card title="Créances et règlements partiels" subtitle="Chaque versement est enregistré séparément et protégé contre les doublons." icon={Banknote}>
+      {permissions.includes("sales.credit") ? <Card title="Crédits clients et relances" subtitle="Les plus urgents en premier. Relancez en un clic, puis notez chaque versement." icon={Banknote}>
         {(branchesQuery.data?.length ?? 0) > 1 ? (
           <Field label="Succursale (boutique)" hint="Choisissez la boutique dont vous voulez voir les crédits clients.">
             <select className="h-11 w-full rounded-control border border-border bg-surface px-3 text-sm" value={activeBranchId} onChange={(e) => setBranchId(e.target.value)}>
@@ -154,16 +186,18 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
         {branchesQuery.isError ? <ApiErrorText error="Impossible de charger les succursales." /> : null}
         {receivablesQuery.isLoading ? <div className="flex justify-center py-6"><Spinner /></div>
           : receivablesQuery.isError ? <div className="mt-3"><ApiErrorText error={receivablesQuery.error instanceof Error ? receivablesQuery.error.message : "Erreur de chargement."} /></div>
-          : (receivablesQuery.data?.length ?? 0) === 0 ? <p className="mt-4 text-sm text-muted-foreground">Aucune créance ouverte dans cette succursale.</p>
-          : <ul className="mt-3 divide-y divide-border">
-            {receivablesQuery.data?.map((row) => {
+          : receivableRows.length === 0 ? <p className="mt-4 text-sm text-muted-foreground">Aucun crédit ouvert dans cette succursale.</p>
+          : <><CreditSummary rows={receivableRows} onlyLate={onlyLate} setOnlyLate={setOnlyLate} />
+          <ul className="mt-3 divide-y divide-border">
+            {shownReceivables.map((row) => {
               const amountMinor = parseMajorAmount(settlementAmounts[row.saleId] ?? "", row.currency);
               const method = settlementMethods[row.saleId] ?? "transfer";
               return <li key={row.saleId} className="space-y-2 py-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div><p className="text-sm font-semibold">{row.customerName}</p><p className="text-xs text-muted-foreground">Vente · {new Date(row.createdAt).toLocaleDateString("fr-FR")}</p></div>
-                  <div className="text-right"><p className="text-sm font-bold text-warning">Solde · {formatMinor(row.dueMinor, row.currency)}</p><p className="text-xs text-muted-foreground">Déjà réglé · {formatMinor(row.paidMinor, row.currency)}</p></div>
+                  <div><p className="text-sm font-semibold">{row.customerName}</p><p className="text-xs text-muted-foreground">Achat du {new Date(row.createdAt).toLocaleDateString("fr-FR")}</p></div>
+                  <div className="text-right"><p className="text-sm font-bold text-warning">Reste · {formatMinor(row.dueMinor, row.currency)}</p><p className="text-xs text-muted-foreground">Déjà payé · {formatMinor(row.paidMinor, row.currency)}</p></div>
                 </div>
+                <CreditFollowUp row={row} shopName={shopName} branchId={activeBranchId} canFollowUp />
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
                   <Input type="number" min="0" step={row.currency === "USD" ? "0.01" : "1"} value={settlementAmounts[row.saleId] ?? ""} onChange={(e) => setSettlementAmounts((current) => ({ ...current, [row.saleId]: e.target.value }))} placeholder={`Montant en ${row.currency}`} aria-label={`Montant du règlement ${row.currency}`} />
                   <select className="h-10 rounded-control border border-border bg-surface px-3 text-sm" value={method} onChange={(e) => setSettlementMethods((current) => ({ ...current, [row.saleId]: e.target.value as "cash" | "card" | "transfer" }))} aria-label="Mode de règlement">
@@ -173,7 +207,17 @@ export function CustomersPanel({ permissions }: { permissions: string[] }) {
                 </div>
               </li>;
             })}
-          </ul>}
+          </ul></>}
+        {termQuery.data ? (
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
+            <span>Sans date choisie, un crédit doit être payé <b className="text-foreground">{termQuery.data.days} jours</b> après la vente.</span>
+            {canEditTerm ? <>
+              <Input type="number" min="1" max="365" value={termDraft} onChange={(e) => setTermDraft(e.target.value)} placeholder={String(termQuery.data.days)} className="h-9 w-20" aria-label="Délai de crédit en jours" />
+              <Button type="button" variant="outline" className="min-h-9 text-xs" disabled={!termDraft || Number(termDraft) < 1 || Number(termDraft) > 365} loading={saveTerm.isPending} onClick={() => saveTerm.mutate(Math.round(Number(termDraft)))}>Changer</Button>
+            </> : null}
+            <ApiErrorText error={saveTerm.error instanceof Error ? saveTerm.error.message : ""} />
+          </div>
+        ) : null}
         <div className="mt-2"><ApiErrorText error={settle.error instanceof Error ? settle.error.message : ""} />{settlementNotice ? <p role="status" className="text-sm text-success">{settlementNotice}</p> : null}</div>
       </Card> : null}
       {canManage ? <Card title="Ajouter un client" subtitle="Vous pouvez aussi créer une fiche directement depuis une vente." icon={UserRoundPlus}>

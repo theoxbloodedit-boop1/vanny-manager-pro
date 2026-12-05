@@ -7,6 +7,7 @@ import {
   numeric,
   boolean,
   timestamp,
+  date,
   index,
   foreignKey,
   uniqueIndex,
@@ -113,6 +114,8 @@ export const sales = pgTable(
     promotionId: uuid("promotion_id"),
     promotionName: text("promotion_name"),
     cashSessionId: uuid("cash_session_id"),
+    /** 0028 — due date of a credit sale (NULL = sale date + org credit term). */
+    creditDueOn: date("credit_due_on", { mode: "string" }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
