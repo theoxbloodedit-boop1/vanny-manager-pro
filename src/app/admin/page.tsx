@@ -57,6 +57,8 @@ import { VariantsPanel } from "@/components/variants-panel";
 import { PromotionsPanel } from "@/components/promotions-panel";
 import { CashPanel } from "@/components/cash-panel";
 import { StockPanel } from "@/components/stock-panel";
+import { ActivitiesManager, CatalogWizard } from "@/components/catalog-wizard";
+import { ReceptionLotsPanel } from "@/components/reception-lots-panel";
 import { CustomersPanel } from "@/components/customers-panel";
 import { CategoryManager } from "@/components/category-manager";
 import { BrandingPanel } from "@/components/branding-panel";
@@ -557,9 +559,11 @@ export default function AdminPage() {
               <div>
                 <h1 className="text-lg font-extrabold tracking-tight">Catalogue</h1>
                 <p className="text-sm text-muted-foreground">
-                  Catégories, produits et services — prix USD et CDF indépendants.
+                  Activités, catégories, produits et services — prix USD et CDF indépendants.
                 </p>
               </div>
+              <ActivitiesManager canEdit={canManageCategories} />
+              {canEditCatalog && <CatalogWizard />}
               {canManageCategories && <CategoryManager canEdit />}
               <CatalogPanel canEdit={canEditCatalog} />
               <VariantsPanel canEdit={perms.includes("products.update")} />
@@ -573,10 +577,11 @@ export default function AdminPage() {
               <div>
                 <h1 className="text-lg font-extrabold tracking-tight">Stock</h1>
                 <p className="text-sm text-muted-foreground">
-                  Positions par succursale, mouvements et transferts.
+                  Positions par succursale, réceptions, lots, mouvements et transferts.
                 </p>
               </div>
               <StockPanel canEdit={canEditStock} />
+              <ReceptionLotsPanel canReceive={canEditStock} canBlock={perms.includes("products.update")} />
             </div>
           )}
 

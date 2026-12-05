@@ -55,6 +55,7 @@ import { readApiResponse } from "@/lib/api-response";
 import { removeSyncedSale } from "@/lib/sales-queue";
 import { findBarcodeMatch } from "@/lib/barcode-match";
 import { formatMinor } from "@/lib/money";
+import { lineTotalMinor, toMilli } from "@/lib/catalog-units";
 
 interface Branch {
   id: string;
@@ -70,7 +71,13 @@ interface Product {
   priceCdfMinor?: number | null;
   totalStock?: number | null;
   hasImage?: boolean;
-  variants?: Array<{ id: string; name: string; barcode?: string | null; priceUsdMinor?: number | null; priceCdfMinor?: number | null }>;
+  variants?: Array<{ id: string; name: string; barcode?: string | null; priceUsdMinor?: number | null; priceCdfMinor?: number | null; stock?: number | null }>;
+  // 0022 — multi-activity catalogue (absent on legacy payloads → simple/1).
+  itemType?: string;
+  unit?: string;
+  unitFactor?: number;
+  unusableStock?: number;
+  packagings?: Array<{ id: string; label: string; factor: number; barcode?: string | null; canSell: boolean; priceUsdMinor?: number | null; priceCdfMinor?: number | null }>;
 }
 interface Customer {
   id: string;
@@ -84,8 +91,20 @@ interface SaleItem {
   qty: number;
   unitPriceMinor: number;
   variantId?: string;
+  /** 0022 — whole packaging sold (casier, carton…) at its own price. */
+  packagingId?: string;
+  /** Divisible unit (kg, L): decimal quantities allowed (3 decimals). */
+  decimal?: boolean;
+  unitLabel?: string;
   cartKey: string;
 }
+
+/** Exact line total (decimal quantities rounded to the minor unit, like the server). */
+function lineMinor(c: { qty: number; unitPriceMinor: number }): number {
+  const milli = toMilli(c.qty);
+  return milli === null ? Math.round(c.qty * c.unitPriceMinor) : lineTotalMinor(milli, c.unitPriceMinor);
+}
+const fmtQty = (q: number) => q.toLocaleString("fr-FR", { maximumFractionDigits: 3 });
 interface Sale {
   id: string;
   branchId: string;
@@ -289,9 +308,10 @@ export default function SalesPage() {
     queryKey: ["branches"],
     queryFn: () => getJson<Branch[]>("/api/branches"),
   });
+  // 0022 — stock shown for the SELECTED branch (a shared product has one stock per branch).
   const products = useQuery<Product[]>({
-    queryKey: ["products"],
-    queryFn: () => getJson<Product[]>("/api/products"),
+    queryKey: ["products", "pos", branchId || "all"],
+    queryFn: () => getJson<Product[]>(branchId ? `/api/products?branchId=${branchId}` : "/api/products"),
     enabled: canUseProtectedOperations,
   });
   const promotions = useQuery<Array<{ id: string; name: string; kind: "percent" | "fixed"; currency: Currency | null; value: number; productId: string | null }>>({
@@ -319,22 +339,52 @@ export default function SalesPage() {
     return variant?.priceCdfMinor ?? p.priceCdfMinor ?? null;
   };
   const hasPriceInCurrency = (p: Product): boolean => productPrice(p, selectedVariants[p.id]) !== null;
+  const packagingPrice = (k: NonNullable<Product["packagings"]>[number]): number | null =>
+    (currency === "USD" ? k.priceUsdMinor : k.priceCdfMinor) ?? null;
+  /** Stock shown in the SALE unit: the selected variant's own stock for `variant` items. */
+  const stockLabel = (p: Product): string => {
+    const variantId = selectedVariants[p.id];
+    const own = p.itemType === "variant" && variantId ? p.variants?.find((v) => v.id === variantId)?.stock : undefined;
+    const q = own ?? p.totalStock;
+    if (q === null || q === undefined) return "";
+    const unusable = p.unusableStock ? ` (dont ${fmtQty(p.unusableStock)} périmé/bloqué)` : "";
+    return ` · stock ${fmtQty(q)}${p.unit && p.unit !== "pièce" ? ` ${p.unit}` : ""}${unusable}`;
+  };
+  const needsVariant = (p: Product) => p.itemType === "variant" && !selectedVariants[p.id];
   const visibleProducts = (products.data ?? []).filter((p) => {
     const term = productSearch.trim().toLocaleLowerCase("fr");
     return !term || [p.name, p.sku ?? "", p.barcode ?? "", p.categoryName ?? ""]
       .some((value) => value.toLocaleLowerCase("fr").includes(term));
   });
 
-  const addProduct = (p: Product, explicitVariantId?: string, useSelectedVariant = true) => {
+  const addProduct = (p: Product, explicitVariantId?: string, useSelectedVariant = true, packagingId?: string) => {
     const variantId = explicitVariantId ?? (useSelectedVariant ? selectedVariants[p.id] || undefined : undefined);
-    const price = productPrice(p, variantId);
+    const packaging = packagingId ? p.packagings?.find((k) => k.id === packagingId) : undefined;
+    const price = packaging ? packagingPrice(packaging) : productPrice(p, variantId);
     if (price === null) return;
-    const cartKey = `${p.id}:${variantId ?? "base"}`;
+    if (p.itemType === "variant" && !variantId) {
+      setError(`Choisissez la taille / couleur de « ${p.name} » avant de l’ajouter.`);
+      return;
+    }
+    const cartKey = `${p.id}:${variantId ?? "base"}${packaging ? `:pk:${packaging.id}` : ""}`;
     const variantName = p.variants?.find((v) => v.id === variantId)?.name;
+    const decimal = !packaging && (p.unitFactor ?? 1) > 1;
+    const unitLabel = packaging ? packaging.label : p.unit;
+    const baseName = variantName ? `${p.name} · ${variantName}` : p.name;
     setCart((prev) => {
       const idx = prev.findIndex((c) => c.cartKey === cartKey);
       if (idx >= 0) { const next = [...prev]; next[idx] = { ...next[idx]!, qty: next[idx]!.qty + 1 }; return next; }
-      return [...prev, { productId: p.id, ...(variantId ? { variantId } : {}), cartKey, name: variantName ? `${p.name} · ${variantName}` : p.name, qty: 1, unitPriceMinor: price }];
+      return [...prev, {
+        productId: p.id,
+        ...(variantId ? { variantId } : {}),
+        ...(packaging ? { packagingId: packaging.id } : {}),
+        ...(decimal ? { decimal } : {}),
+        ...(unitLabel ? { unitLabel } : {}),
+        cartKey,
+        name: packaging ? `${baseName} (${packaging.label})` : baseName,
+        qty: 1,
+        unitPriceMinor: price,
+      }];
     });
   };
 
@@ -351,6 +401,15 @@ export default function SalesPage() {
       if (productPrice(match, barcodeMatch.variantId ?? selectedVariants[match.id]) === null) {
         throw new Error(`« ${match.name} » n'a pas de prix en ${currency}.`);
       }
+      if (barcodeMatch.packagingId) {
+        const k = match.packagings?.find((x) => x.id === barcodeMatch.packagingId);
+        if (!k?.canSell || packagingPrice(k) === null) {
+          throw new Error(`Le conditionnement « ${k?.label ?? code} » n'est pas vendable en ${currency}.`);
+        }
+        addProduct(match, undefined, false, barcodeMatch.packagingId);
+        setBarcode("");
+        return;
+      }
       addProduct(match, barcodeMatch.variantId, false);
       setBarcode("");
     },
@@ -358,13 +417,18 @@ export default function SalesPage() {
   });
 
   const setQty = (cartKey: string, qty: number) => {
-    setCart((prev) => prev.map((c) => (c.cartKey === cartKey ? { ...c, qty: Math.max(1, qty) } : c)));
+    setCart((prev) => prev.map((c) => {
+      if (c.cartKey !== cartKey) return c;
+      // Decimal units (kg, L): 3 decimals, minimum 0.001; others stay whole ≥ 1.
+      const next = c.decimal ? Math.max(0.001, Math.round(qty * 1000) / 1000) : Math.max(1, Math.round(qty));
+      return { ...c, qty: next };
+    }));
   };
   const removeItem = (cartKey: string) => setCart((prev) => prev.filter((c) => c.cartKey !== cartKey));
 
-  const totalMinor = cart.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0);
+  const totalMinor = cart.reduce((sum, c) => sum + lineMinor(c), 0);
   const chosenPromotion = promotions.data?.find((p) => p.id === promotionId);
-  const promotionEligibleTotal = chosenPromotion ? cart.filter((c) => !chosenPromotion.productId || c.productId === chosenPromotion.productId).reduce((sum,c)=>sum+c.qty*c.unitPriceMinor,0) : 0;
+  const promotionEligibleTotal = chosenPromotion ? cart.filter((c) => !chosenPromotion.productId || c.productId === chosenPromotion.productId).reduce((sum, c) => sum + lineMinor(c), 0) : 0;
   const discountMinor = chosenPromotion ? (chosenPromotion.kind === "percent" ? Math.floor(promotionEligibleTotal * chosenPromotion.value / 100) : Math.min(promotionEligibleTotal, chosenPromotion.value)) : Math.max(0, Math.min(parseInt(discountInput || "0", 10) || 0, totalMinor));
   const paidMinor = Math.max(0, totalMinor - discountMinor);
 
@@ -402,7 +466,7 @@ export default function SalesPage() {
     if (!printer) throw new Error("Connectez l’imprimante Bluetooth d’abord.");
     const branchName = branches.data?.find((b) => b.id === branchId)?.name ?? "";
     const dateLabel = new Date().toLocaleString("fr-FR");
-    const total = items.reduce((s, c) => s + c.qty * c.unitPriceMinor, 0);
+    const total = items.reduce((s, c) => s + lineMinor(c), 0);
     const lines = buildTicket({
       orgName: "VANNY",
       branchName,
@@ -411,7 +475,7 @@ export default function SalesPage() {
         name: c.name,
         qty: c.qty,
         unitPrice: formatAmount(c.unitPriceMinor),
-        total: formatAmount(c.qty * c.unitPriceMinor),
+        total: formatAmount(lineMinor(c)),
       })),
       total: formatAmount(total),
       payment: "COMPTANT",
@@ -480,7 +544,7 @@ export default function SalesPage() {
         customerId: customerId ?? undefined,
         customerName: customerName.trim() || undefined,
         customerPhone: customerPhone || undefined,
-        items: cart.map(({ productId, variantId, name, qty, unitPriceMinor }) => ({ productId, ...(variantId ? { variantId } : {}), name, qty, unitPriceMinor })),
+        items: cart.map(({ productId, variantId, packagingId, name, qty, unitPriceMinor }) => ({ productId, ...(variantId ? { variantId } : {}), ...(packagingId ? { packagingId } : {}), name, qty, unitPriceMinor })),
       };
       const fingerprint = JSON.stringify(saleDetails);
       const idempotencyKey = checkoutIdempotencyKey.current?.fingerprint === fingerprint
@@ -535,9 +599,11 @@ export default function SalesPage() {
           name: c.name,
           qty: c.qty,
           unitPriceMinor: c.unitPriceMinor,
+          lineTotalMinor: lineMinor(c),
+          ...(c.unitLabel ? { unitLabel: c.unitLabel } : {}),
         })),
-        totalMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0),
-        discountMinor: sold.reduce((sum, c) => sum + c.qty * c.unitPriceMinor, 0) - paidMinor,
+        totalMinor: sold.reduce((sum, c) => sum + lineMinor(c), 0),
+        discountMinor: sold.reduce((sum, c) => sum + lineMinor(c), 0) - paidMinor,
         dateLabel: new Date().toLocaleString("fr-FR"),
       };
       const pdf = buildInvoicePdf(invoiceData);
@@ -773,18 +839,33 @@ export default function SalesPage() {
                         )}
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold">{p.name}</p>
-                          {p.variants?.length ? <Select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants(v => ({...v,[p.id]:e.target.value}))} className="mt-1 h-8 text-xs"><option value="">Produit standard</option>{p.variants.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select> : null}
+                          {p.variants?.length ? <Select aria-label={`Variante de ${p.name}`} value={selectedVariants[p.id] ?? ""} onChange={(e) => setSelectedVariants(v => ({...v,[p.id]:e.target.value}))} className="mt-1 h-8 text-xs"><option value="">{p.itemType === "variant" ? "— taille / couleur —" : "Produit standard"}</option>{p.variants.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select> : null}
                           <p className="text-xs text-muted-foreground">
                             {p.categoryName ? `${p.categoryName} · ` : ""}
                             {hasPriceInCurrency(p) ? formatAmount(productPrice(p, selectedVariants[p.id])!) : "prix n/a en " + currency}
-                            {p.totalStock !== null && p.totalStock !== undefined ? ` · stock ${p.totalStock}` : ""}
+                            {stockLabel(p)}
                           </p>
+                          {(p.packagings ?? []).some((k) => k.canSell && packagingPrice(k) !== null) && (
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {(p.packagings ?? []).filter((k) => k.canSell && packagingPrice(k) !== null).map((k) => (
+                                <button
+                                  key={k.id}
+                                  type="button"
+                                  onClick={() => addProduct(p, undefined, true, k.id)}
+                                  className="rounded-full border border-border px-2 py-0.5 text-[11px] font-semibold hover:bg-surface"
+                                >
+                                  + {k.label} · {formatAmount(packagingPrice(k)!)}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <Button
                         variant="outline"
                         className="h-8 w-8 p-0 disabled:opacity-40"
-                        disabled={!hasPriceInCurrency(p)}
+                        disabled={!hasPriceInCurrency(p) || needsVariant(p)}
+                        title={needsVariant(p) ? "Choisissez d'abord la taille / couleur" : undefined}
                         onClick={() => addProduct(p)}
                         aria-label={`Ajouter ${p.name}`}
                       >
@@ -820,10 +901,27 @@ export default function SalesPage() {
                       <span className="min-w-0 flex-1 truncate text-sm font-semibold">{c.name}</span>
                       <div className="flex items-center gap-1">
                         <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.cartKey, c.qty - 1)} aria-label="diminuer">–</Button>
-                        <span className="w-6 text-center text-sm tabular-nums">{c.qty}</span>
+                        {c.decimal ? (
+                          <input
+                            inputMode="decimal"
+                            aria-label={`Quantité en ${c.unitLabel ?? "unité"}`}
+                            defaultValue={fmtQty(c.qty)}
+                            key={`${c.cartKey}-${c.qty}`}
+                            onBlur={(e) => {
+                              const m = toMilli(e.target.value);
+                              if (m === null) { e.target.value = fmtQty(c.qty); return; }
+                              setQty(c.cartKey, m / 1000);
+                            }}
+                            onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+                            className="w-16 rounded-control border border-border bg-surface-raised px-1 text-center text-sm tabular-nums"
+                          />
+                        ) : (
+                          <span className="w-6 text-center text-sm tabular-nums">{c.qty}</span>
+                        )}
+                        {c.unitLabel && c.unitLabel !== "pièce" && <span className="text-[11px] text-muted-foreground">{c.unitLabel}</span>}
                         <Button variant="outline" className="h-7 w-7 p-0" onClick={() => setQty(c.cartKey, c.qty + 1)} aria-label="augmenter">+</Button>
                       </div>
-                      <span className="w-20 text-right text-sm tabular-nums">{formatAmount(c.qty * c.unitPriceMinor)}</span>
+                      <span className="w-20 text-right text-sm tabular-nums">{formatAmount(lineMinor(c))}</span>
                       <Button variant="ghost" className="h-7 w-7 p-0" onClick={() => removeItem(c.cartKey)} aria-label="supprimer">
                         <Trash2 className="size-4 text-muted-foreground" />
                       </Button>

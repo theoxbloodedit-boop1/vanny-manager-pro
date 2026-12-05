@@ -20,4 +20,10 @@ describe("findBarcodeMatch", () => {
     expect(findBarcodeMatch(results, "8410000000003")).toBeNull();
     expect(findBarcodeMatch(results, " ")).toBeNull();
   });
+
+  it("0022 — finds a packaging barcode (casier) and returns its packaging id", () => {
+    const withPack = [{ id: "primus", barcode: "BOTTLE-1", packagings: [{ id: "casier", barcode: "CASIER-1" }] }];
+    expect(findBarcodeMatch(withPack, "CASIER-1")).toEqual({ product: withPack[0], packagingId: "casier" });
+    expect(findBarcodeMatch(withPack, "BOTTLE-1")).toEqual({ product: withPack[0] });
+  });
 });

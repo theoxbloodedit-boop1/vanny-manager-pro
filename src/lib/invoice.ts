@@ -20,6 +20,10 @@ export interface InvoiceLine {
   name: string;
   qty: number;
   unitPriceMinor: number;
+  /** Exact line total (decimal quantities, packagings). Falls back to qty × price. */
+  lineTotalMinor?: number;
+  /** Sale unit shown next to the quantity (kg, casier, bouteille…). */
+  unitLabel?: string;
 }
 
 export interface InvoiceData {
@@ -96,10 +100,11 @@ export function buildInvoicePdf(data: InvoiceData): Blob {
     // Découpage du nom si trop long.
     const nameLines = doc.splitTextToSize(line.name, 150);
     doc.text(nameLines[0] ?? line.name, margin, cursor);
-    doc.text(String(line.qty), margin + 160, cursor);
+    const qtyLabel = new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 }).format(line.qty);
+    doc.text(line.unitLabel ? `${qtyLabel} ${line.unitLabel}` : qtyLabel, margin + 160, cursor);
     doc.text(formatMoney(line.unitPriceMinor, data.currency), margin + 230, cursor);
     doc.text(
-      formatMoney(line.qty * line.unitPriceMinor, data.currency),
+      formatMoney(line.lineTotalMinor ?? Math.round(line.qty * line.unitPriceMinor), data.currency),
       right,
       cursor,
       { align: "right" },

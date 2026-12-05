@@ -84,7 +84,15 @@ interface ProductRow {
   priceUsdMinor?: number | null;
   priceCdfMinor?: number | null;
   totalStock?: number | null;
+  // 0022 — unit, variant availability, unusable lots (read-only for sellers).
+  itemType?: string;
+  kind?: string;
+  unit?: string;
+  unusableStock?: number;
+  variants?: Array<{ id: string; name: string; stock?: number | null }>;
 }
+
+const fmtQty = (q: number) => q.toLocaleString("fr-FR", { maximumFractionDigits: 3 });
 
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(path, { cache: "no-store" });
@@ -493,8 +501,24 @@ export default function VendeurPage() {
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold">{p.name}</p>
                           <p className="text-xs text-muted-foreground">
-                            {p.categoryName ? `${p.categoryName} · ` : ""}stock {p.totalStock ?? "—"}
+                            {p.categoryName ? `${p.categoryName} · ` : ""}
+                            {p.kind === "service" || p.itemType === "recipe"
+                              ? (p.kind === "service" ? "service" : "plat")
+                              : `stock ${p.totalStock == null ? "—" : fmtQty(p.totalStock)}${p.unit && p.unit !== "pièce" ? ` ${p.unit}` : ""}`}
+                            {p.unusableStock ? ` (dont ${fmtQty(p.unusableStock)} périmé/bloqué)` : ""}
                           </p>
+                          {p.itemType === "variant" && (p.variants?.length ?? 0) > 0 && (
+                            <p className="mt-1 flex flex-wrap gap-1">
+                              {p.variants!.map((v) => (
+                                <span
+                                  key={v.id}
+                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${(v.stock ?? 0) > 0 ? "bg-success-soft text-success" : "bg-surface-inset text-muted-foreground line-through"}`}
+                                >
+                                  {v.name} · {fmtQty(v.stock ?? 0)}
+                                </span>
+                              ))}
+                            </p>
+                          )}
                         </div>
                         <span className="text-sm font-semibold tabular-nums">
                           {p.priceUsdMinor != null ? `${formatAmount(p.priceUsdMinor, "USD")}` : ""}

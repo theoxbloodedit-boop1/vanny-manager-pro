@@ -12,7 +12,10 @@ import {
   primaryKey,
   foreignKey,
   type AnyPgColumn,
+  jsonb,
+  date,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { currencyEnum, productKindEnum, stockMovementTypeEnum } from "./enums";
 import { branches, organizations } from "./org";
 import { tenantIsolationPolicy } from "./rls";
@@ -21,6 +24,40 @@ import { tenantIsolationPolicy } from "./rls";
  * CATALOG — CTO Decision 2 (revised): selling prices live in their own
  * normalized table, so a product can be USD-only, CDF-only, or both.
  */
+/**
+ * 0022 — ACTIVITIES: one company (org), several trades (boutique + bar…).
+ * `sector` selects the typed form template (src/lib/catalog-templates.ts).
+ */
+export const ACTIVITY_SECTORS = [
+  "clothing",
+  "bar_restaurant",
+  "pharmacy",
+  "salon",
+  "grocery",
+  "general",
+] as const;
+export type ActivitySector = (typeof ACTIVITY_SECTORS)[number];
+
+export const activities = pgTable(
+  "activities",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id")
+      .notNull()
+      .references(() => organizations.id, { onDelete: "cascade" }),
+    sector: text("sector").$type<ActivitySector>().notNull(),
+    name: text("name").notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    sortOrder: integer("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("activities_id_org_uq").on(t.id, t.orgId),
+    uniqueIndex("activities_org_name_uq").on(t.orgId, sql`lower(${t.name})`),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
 export const categories = pgTable(
   "categories",
   {
@@ -39,12 +76,20 @@ export const categories = pgTable(
     icon: text("icon"),
     /** Optional accent color (#RRGGBB) for the category chip. */
     color: text("color"),
+    /** 0022 — owning activity (NULL = shared by every activity / legacy). */
+    activityId: uuid("activity_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
     index("categories_org_idx").on(t.orgId),
     index("categories_org_sort_idx").on(t.orgId, t.sortOrder),
-    uniqueIndex("categories_org_name_uq").on(t.orgId, t.name),
+    // 0022: name unique PER ACTIVITY (replaces categories_org_name_uq).
+    uniqueIndex("categories_org_activity_name_uq").on(
+      t.orgId,
+      sql`coalesce(${t.activityId}, '00000000-0000-0000-0000-000000000000'::uuid)`,
+      t.name,
+    ),
+    foreignKey({ columns: [t.activityId, t.orgId], foreignColumns: [activities.id, activities.orgId], name: "categories_activity_org_fk" }),
     tenantIsolationPolicy(t.orgId),
   ],
 ).enableRLS();
@@ -84,9 +129,24 @@ export const products = pgTable(
     lowStockThreshold: integer("low_stock_threshold"),
     isActive: boolean("is_active").notNull().default(true),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    // ---- 0022 — multi-activity catalogue (all defaulted: legacy unchanged) ----
+    /** Owning activity (NULL = legacy / not classified). */
+    activityId: uuid("activity_id"),
+    /** simple | variant | batch | serial | service | recipe — drives stock scope. */
+    itemType: text("item_type").$type<ItemType>().notNull().default("simple"),
+    /** Stock-tracking unit (g, ml, bouteille…). NULL = same as `unit`. */
+    baseUnit: text("base_unit"),
+    /** How many BASE units one SALE unit (`unit`) holds (kg = 1000 g). */
+    unitFactor: integer("unit_factor").notNull().default(1),
+    /** Descriptive trade attributes, validated against the sector template. */
+    attributes: jsonb("attributes").$type<Record<string, string | number | boolean>>().notNull().default({}),
+    /** Recipe items: consume the components' stock when sold (owner switch). */
+    consumeRecipe: boolean("consume_recipe").notNull().default(false),
+    requiresPrescription: boolean("requires_prescription").notNull().default(false),
   },
   (t) => [
     uniqueIndex("products_org_sku_uq").on(t.orgId, t.sku),
+    index("products_org_activity_idx").on(t.orgId, t.activityId),
     index("products_org_barcode_idx").on(t.orgId, t.barcode),
     index("products_org_updated_idx").on(t.orgId, t.updatedAt), // offline sync cursor
     /**
@@ -147,6 +207,11 @@ export const productVariants = pgTable(
     priceCdfMinor: bigint("price_cdf_minor", { mode: "number" }),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    // 0022 — structured attributes ({ taille: "M", couleur: "Rouge" }), own cost & threshold.
+    attributes: jsonb("attributes").$type<Record<string, string>>().notNull().default({}),
+    costUsdMinor: bigint("cost_usd_minor", { mode: "number" }),
+    costCdfMinor: bigint("cost_cdf_minor", { mode: "number" }),
+    lowStockThreshold: integer("low_stock_threshold"),
   },
   (t) => [
     foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "product_variants_product_org_fk" }).onDelete("cascade"),
@@ -201,9 +266,18 @@ export const stockMovements = pgTable(
     reason: text("reason"),
     createdById: text("created_by_id").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** 0022 — variant dimension (only meaningful for item_type = 'variant'). */
+    variantId: uuid("variant_id"),
+    /** 0022 — lot dimension (item_type = 'batch'). */
+    batchId: uuid("batch_id"),
+    /** 0022 — supplier of a reception (`purchase`). */
+    supplierId: uuid("supplier_id"),
   },
   (t) => [
     index("stock_movements_org_branch_product_idx").on(t.orgId, t.branchId, t.productId),
+    index("stock_movements_org_product_variant_idx").on(t.orgId, t.productId, t.variantId),
+    index("stock_movements_org_batch_idx").on(t.orgId, t.batchId),
+    index("stock_movements_org_reference_idx").on(t.orgId, t.reference),
     index("stock_movements_org_product_idx").on(t.orgId, t.productId),
     index("stock_movements_org_created_idx").on(t.orgId, t.createdAt),
     foreignKey({
@@ -217,6 +291,153 @@ export const stockMovements = pgTable(
     tenantIsolationPolicy(t.orgId),
   ],
 ).enableRLS();
+
+/** 0022 — packagings = units & conversions; `factor` is in BASE units. */
+export const productPackagings = pgTable(
+  "product_packagings",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    label: text("label").notNull(),
+    factor: integer("factor").notNull(),
+    barcode: text("barcode"),
+    priceUsdMinor: bigint("price_usd_minor", { mode: "number" }),
+    priceCdfMinor: bigint("price_cdf_minor", { mode: "number" }),
+    costUsdMinor: bigint("cost_usd_minor", { mode: "number" }),
+    costCdfMinor: bigint("cost_cdf_minor", { mode: "number" }),
+    canSell: boolean("can_sell").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("product_packagings_id_org_uq").on(t.id, t.orgId),
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "product_packagings_product_org_fk" }).onDelete("cascade"),
+    index("product_packagings_org_barcode_idx").on(t.orgId, t.barcode),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — lots. Quantities are NEVER stored here: they live in the ledger. */
+export const productBatches = pgTable(
+  "product_batches",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    variantId: uuid("variant_id"),
+    lotNumber: text("lot_number").notNull(),
+    manufacturedOn: date("manufactured_on"),
+    expiresOn: date("expires_on"),
+    blockedAt: timestamp("blocked_at", { withTimezone: true }),
+    blockedReason: text("blocked_reason"),
+    blockedBy: text("blocked_by"),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique("product_batches_id_org_uq").on(t.id, t.orgId),
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "product_batches_product_org_fk" }),
+    uniqueIndex("product_batches_lot_uq").on(t.orgId, t.productId, t.lotNumber),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — service extension (salon): duration and commission. */
+export const productServiceDetails = pgTable(
+  "product_service_details",
+  {
+    productId: uuid("product_id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    durationMinutes: integer("duration_minutes"),
+    commissionBps: integer("commission_bps"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "product_service_details_product_org_fk" }).onDelete("cascade"),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — staff authorised to perform a service. */
+export const serviceStaff = pgTable(
+  "service_staff",
+  {
+    productId: uuid("product_id").notNull(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    memberId: text("member_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.productId, t.memberId] }),
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "service_staff_product_org_fk" }).onDelete("cascade"),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — recipe / bill of materials. `qtyBase` is in the COMPONENT's base unit. */
+export const recipeComponents = pgTable(
+  "recipe_components",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    componentProductId: uuid("component_product_id").notNull(),
+    componentVariantId: uuid("component_variant_id"),
+    qtyBase: integer("qty_base").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "recipe_components_product_org_fk" }).onDelete("cascade"),
+    foreignKey({ columns: [t.componentProductId, t.orgId], foreignColumns: [products.id, products.orgId], name: "recipe_components_component_org_fk" }),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — per-branch price/threshold overrides for a shared catalogue identity. */
+export const branchProductSettings = pgTable(
+  "branch_product_settings",
+  {
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    branchId: uuid("branch_id").notNull().references(() => branches.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    priceUsdMinor: bigint("price_usd_minor", { mode: "number" }),
+    priceCdfMinor: bigint("price_cdf_minor", { mode: "number" }),
+    lowStockThreshold: integer("low_stock_threshold"),
+    updatedBy: text("updated_by"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.branchId, t.productId] }),
+    foreignKey({ columns: [t.productId, t.orgId], foreignColumns: [products.id, products.orgId], name: "branch_product_settings_product_org_fk" }).onDelete("cascade"),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+/** 0022 — APPEND-ONLY price & cost history (DB trigger + ledger grep test). */
+export const catalogPriceHistory = pgTable(
+  "catalog_price_history",
+  {
+    id: uuid("id").primaryKey(),
+    orgId: uuid("org_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+    productId: uuid("product_id").notNull(),
+    variantId: uuid("variant_id"),
+    packagingId: uuid("packaging_id"),
+    branchId: uuid("branch_id"),
+    field: text("field").$type<"price" | "cost">().notNull(),
+    currency: currencyEnum("currency").notNull(),
+    amountMinor: bigint("amount_minor", { mode: "number" }),
+    changedBy: text("changed_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("catalog_price_history_product_idx").on(t.orgId, t.productId, t.createdAt),
+    tenantIsolationPolicy(t.orgId),
+  ],
+).enableRLS();
+
+export const ITEM_TYPES = ["simple", "variant", "batch", "serial", "service", "recipe"] as const;
+export type ItemType = (typeof ITEM_TYPES)[number];
 
 export type Product = typeof products.$inferSelect;
 export type NewProduct = typeof products.$inferInsert;

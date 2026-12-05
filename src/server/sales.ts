@@ -5,7 +5,7 @@ import { members, users } from "../db/schema/auth";
 import { cashSessions } from "../db/schema/cash";
 import { branches, branchAccess, organizations } from "../db/schema/org";
 import { calendarPeriodStart } from "../lib/calendar";
-import { products, productPrices, productVariants, stockMovements } from "../db/schema/catalog";
+import { products, stockMovements } from "../db/schema/catalog";
 import { customers, sales, salesItems, promotions } from "../db/schema/sales";
 import { receivablePayments } from "../db/schema/receivables";
 import { activityLog } from "../db/schema/sections";
@@ -15,7 +15,8 @@ import { ApiError } from "./errors";
 import { requireActiveOrg } from "./members";
 import { authorize } from "./rbac/authorize";
 import { parseRoleList } from "./rbac/permissions";
-import { currentQty, lockProduct } from "./inventory";
+import { lockProduct } from "./inventory";
+import { planStockMovements, resolveSaleLines, reverseSaleMovements } from "./sale-lines";
 
 /**
  * SALES — système de vente (point de vente) pour les vendeurs et l'équipe.
@@ -33,8 +34,14 @@ const PAYMENT_METHODS = ["cash", "card", "credit", "transfer"] as const;
 const saleItemBody = z.object({
   productId: z.string().uuid().optional(),
   variantId: z.string().uuid().optional(),
+  /** 0022 — sell a whole packaging (casier, carton…) at its own price. */
+  packagingId: z.string().uuid().optional(),
   name: z.string().min(1).max(200),
-  qty: z.number().int().min(1).max(9999),
+  /**
+   * Integer (legacy) or up to 3 decimals for divisible units (1.235 kg).
+   * The server checks that qty × factor is a whole number of base units.
+   */
+  qty: z.union([z.number().positive().max(99_999), z.string().trim().min(1).max(12)]),
   unitPriceMinor: z.number().int().min(0),
 });
 
@@ -309,9 +316,10 @@ export async function createSale(headers: Headers, raw: unknown) {
       }
     }
 
-    // Total + line items.
-    const lineTotals = body.items.map((it) => it.qty * it.unitPriceMinor);
-    const totalMinor = lineTotals.reduce((a, b) => a + b, 0);
+    // 0022 — resolve every line: exact quantity (unit/packaging), variant,
+    // standard price (packaging → variant → branch → catalogue), cost snapshot.
+    const lines = await resolveSaleLines(db, orgId, body.branchId, body.currency, body.items);
+    const totalMinor = lines.reduce((a, l) => a + l.lineTotal, 0);
 
     // --- REMISE : ne peut jamais dépasser le total (le montant payé reste ≥ 0).
     let promotionId: string | null = null;
@@ -325,7 +333,12 @@ export async function createSale(headers: Headers, raw: unknown) {
         sql`(${promotions.endsAt} IS NULL OR ${promotions.endsAt} >= ${now})`,
       )).limit(1);
       if (!promo) throw new ApiError(400, "PROMOTION_INVALID", "Cette promotion n’est plus valide.");
-      const applied = calculatePromotionDiscount(promo, body.currency, body.items);
+      // Lines passed as (1 × line total) so decimal quantities stay exact.
+      const applied = calculatePromotionDiscount(
+        promo,
+        body.currency,
+        lines.map((l) => ({ productId: l.productId ?? undefined, qty: 1, unitPriceMinor: l.lineTotal })),
+      );
       promotionId = applied.id;
       promotionName = applied.name;
       discountMinor = applied.discountMinor;
@@ -334,85 +347,17 @@ export async function createSale(headers: Headers, raw: unknown) {
       throw new ApiError(400, "INVALID_DISCOUNT", "La remise ne peut pas dépasser le total de la vente.");
     }
 
-    // --- ACTION DE STOCK : verrou advisory + vérification pour chaque ligne.
-    // Empêche un stock négatif en cas de ventes concurrentes (Scénario 4).
-    const stockedLines = body.items.filter((it) => it.productId);
-    const seenProducts = new Set<string>();
-    for (const it of stockedLines) {
-      if (seenProducts.has(it.productId!)) continue;
-      seenProducts.add(it.productId!);
-      // Vérifie que le produit existe et n'est pas un service (pas de stock).
-      const [prod] = await db
-        .select({ kind: products.kind })
-        .from(products)
-        .where(and(eq(products.id, it.productId!), eq(products.orgId, orgId)))
-        .limit(1);
-      if (!prod) throw new ApiError(404, "NOT_FOUND", "Produit introuvable.");
-      if (prod.kind === "service") {
-        throw new ApiError(409, "SERVICE_NO_STOCK", "Les services ne touchent pas le stock.");
-      }
-      await lockProduct(db, orgId, it.productId!);
-      const available = await currentQty(db, orgId, body.branchId, it.productId!);
-      // Somme des quantités demandées pour ce produit dans la vente.
-      const requested = stockedLines
-        .filter((l) => l.productId === it.productId)
-        .reduce((a, l) => a + l.qty, 0);
-      if (available < requested) {
-        throw new ApiError(
-          409,
-          "INSUFFICIENT_STOCK",
-          `Stock insuffisant : ${available} en stock, ${requested} demandés.`,
-        );
-      }
-    }
-
-    for (const item of body.items) {
-      if (item.variantId) {
-        if (!item.productId) throw new ApiError(400, "INVALID_VARIANT", "Une variante doit être liée à un produit.");
-        const [variant] = await db.select({ id: productVariants.id }).from(productVariants).where(and(eq(productVariants.id, item.variantId), eq(productVariants.productId, item.productId), eq(productVariants.orgId, orgId), eq(productVariants.isActive, true))).limit(1);
-        if (!variant) throw new ApiError(400, "INVALID_VARIANT", "Cette variante n’appartient pas au produit sélectionné.");
-      }
-    }
+    // --- ACTION DE STOCK : verrous advisory triés + vérification dans la bonne
+    // portée (produit / variante / lots FEFO / ingrédients de recette). Un
+    // service ne crée jamais de mouvement. Rien n'est écrit si le stock manque.
+    const plannedMovements = await planStockMovements(db, orgId, body.branchId, lines);
 
     // The server, not the browser, decides whether a submitted unit price is
     // the configured price. Any free-text or negotiated line needs owner-only
-    // sales.price_override permission; variants inherit the base price when
-    // their currency-specific override is NULL.
-    let hasPriceOverride = false;
-    for (const item of body.items) {
-      if (!item.productId) {
-        hasPriceOverride = true;
-        continue;
-      }
-      const [basePrice] = await db
-        .select({ amountMinor: productPrices.amountMinor })
-        .from(productPrices)
-        .where(and(
-          eq(productPrices.productId, item.productId),
-          eq(productPrices.orgId, orgId),
-          eq(productPrices.currency, body.currency),
-        ))
-        .limit(1);
-      let standardPrice = basePrice?.amountMinor ?? null;
-      if (item.variantId) {
-        const [variant] = await db
-          .select({ priceUsdMinor: productVariants.priceUsdMinor, priceCdfMinor: productVariants.priceCdfMinor })
-          .from(productVariants)
-          .where(and(
-            eq(productVariants.id, item.variantId),
-            eq(productVariants.productId, item.productId),
-            eq(productVariants.orgId, orgId),
-            eq(productVariants.isActive, true),
-          ))
-          .limit(1);
-        const variantPrice = body.currency === "USD" ? variant?.priceUsdMinor : variant?.priceCdfMinor;
-        standardPrice = variantPrice ?? standardPrice;
-      }
-      if (standardPrice == null) {
-        throw new ApiError(400, "PRICE_MISSING", "Aucun prix standard n’est configuré pour cet article dans cette devise.");
-      }
-      if (item.unitPriceMinor !== Number(standardPrice)) hasPriceOverride = true;
-    }
+    // sales.price_override permission.
+    const hasPriceOverride = lines.some(
+      (l) => l.standardPrice === null || l.input.unitPriceMinor !== l.standardPrice,
+    );
     if (hasPriceOverride) {
       await authorize(db, { userId, permission: "sales.price_override" });
     }
@@ -439,47 +384,46 @@ export async function createSale(headers: Headers, raw: unknown) {
       })
       .returning({ id: sales.id });
 
-    const itemIds = body.items.map(() => uuidv7());
-    const costSnapshots = await Promise.all(body.items.map(async (it) => {
-      if (!it.productId) return null;
-      const [product] = await db.select({ costUsdMinor: products.costUsdMinor, costCdfMinor: products.costCdfMinor })
-        .from(products).where(and(eq(products.id, it.productId), eq(products.orgId, orgId))).limit(1);
-      return body.currency === "USD" ? product?.costUsdMinor ?? null : product?.costCdfMinor ?? null;
-    }));
     await db
       .insert(salesItems)
       .values(
-        body.items.map((it, i) => ({
-          id: itemIds[i]!,
+        lines.map((l) => ({
+          id: uuidv7(),
           orgId,
           saleId: saleRow!.id,
-          productId: it.productId ?? null,
-          variantId: it.variantId ?? null,
-          name: it.name,
-          qty: it.qty,
-          unitPriceMinor: it.unitPriceMinor,
-          unitCostMinor: costSnapshots[i] ?? null,
-          costCurrency: costSnapshots[i] == null ? null : body.currency,
-          totalMinor: it.qty * it.unitPriceMinor,
+          productId: l.productId,
+          variantId: l.variantId,
+          name: l.input.name,
+          qty: l.qtyInt,
+          unitPriceMinor: l.input.unitPriceMinor,
+          unitCostMinor: l.unitCost,
+          costCurrency: l.unitCost == null ? null : body.currency,
+          totalMinor: l.lineTotal,
+          qtyDecimal: l.qtyDecimal,
+          qtyBase: l.qtyBase,
+          unitLabel: l.unitLabel,
+          packagingId: l.packagingId,
+          lineCostMinor: l.lineCost,
         })),
       );
 
-    // Decrease stock: one `sale` movement per line (qtyDelta negative).
-    if (stockedLines.length > 0) {
-      await db
-        .insert(stockMovements)
-        .values(
-          stockedLines.map((it) => ({
-            id: uuidv7(),
-            orgId,
-            branchId: body.branchId,
-            productId: it.productId!,
-            type: "sale" as const,
-            qtyDelta: -it.qty,
-            reference: saleRow!.id,
-            createdById: userId,
-          })),
-        );
+    // Decrease stock: traced `sale` / `consumption` movements (qtyDelta < 0).
+    if (plannedMovements.length > 0) {
+      await db.insert(stockMovements).values(
+        plannedMovements.map((m) => ({
+          id: uuidv7(),
+          orgId,
+          branchId: body.branchId,
+          productId: m.productId,
+          variantId: m.variantId,
+          batchId: m.batchId,
+          type: m.type,
+          qtyDelta: m.qtyDelta,
+          reference: saleRow!.id,
+          reason: m.reason,
+          createdById: userId,
+        })),
+      );
     }
 
     // Credit sale: increase the customer's outstanding credit (montant payé).
@@ -728,29 +672,37 @@ export async function cancelSale(headers: Headers, saleId: string) {
       throw new ApiError(409, "PAYMENT_ALREADY_RECORDED", "Cette vente a déjà reçu un règlement. Traitez d’abord le remboursement du règlement pour préserver la comptabilité.");
     }
 
-    // Restauration du stock : une ligne `return` positive par produit stocké.
-    const items = await db
-      .select({ productId: salesItems.productId, qty: salesItems.qty })
-      .from(salesItems)
-      .where(eq(salesItems.saleId, saleId));
-    const byProduct = new Map<string, number>();
-    for (const it of items) {
-      if (!it.productId) continue;
-      byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
-    }
-    for (const [productId, qty] of byProduct) {
-      await lockProduct(db, orgId, productId);
-      await db.insert(stockMovements).values({
-        id: uuidv7(),
-        orgId,
-        branchId: sale.branchId,
-        productId,
-        type: "return",
-        qtyDelta: qty,
-        reference: sale.id,
-        reason: "annulation de vente",
-        createdById: userId,
-      });
+    // 0022: replay EXACTLY the sale's movements in reverse (variant, lot and
+    // recipe ingredients included). Legacy sales without movements fall back
+    // to the historical per-product restoration from the sale lines.
+    const reversed = await reverseSaleMovements(db, orgId, sale, userId, "annulation de vente", uuidv7);
+    if (!reversed) {
+      const items = await db
+        .select({ productId: salesItems.productId, qty: salesItems.qty, qtyBase: salesItems.qtyBase, kind: products.kind })
+        .from(salesItems)
+        .leftJoin(products, eq(products.id, salesItems.productId))
+        .where(eq(salesItems.saleId, saleId));
+      const byProduct = new Map<string, number>();
+      for (const it of items) {
+        // Only pre-0022 lines (qty_base NULL) of stocked goods: a 0022 line
+        // without movements is a service/dish that never touched the stock.
+        if (!it.productId || it.qtyBase !== null || it.kind !== "product") continue;
+        byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
+      }
+      for (const [productId, qty] of byProduct) {
+        await lockProduct(db, orgId, productId);
+        await db.insert(stockMovements).values({
+          id: uuidv7(),
+          orgId,
+          branchId: sale.branchId,
+          productId,
+          type: "return",
+          qtyDelta: qty,
+          reference: sale.id,
+          reason: "annulation de vente",
+          createdById: userId,
+        });
+      }
     }
 
     // Statut annulé.
@@ -813,28 +765,37 @@ export async function refundSale(headers: Headers, saleId: string) {
     }
 
     // Restauration du stock.
-    const items = await db
-      .select({ productId: salesItems.productId, qty: salesItems.qty })
-      .from(salesItems)
-      .where(eq(salesItems.saleId, saleId));
-    const byProduct = new Map<string, number>();
-    for (const it of items) {
-      if (!it.productId) continue;
-      byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
-    }
-    for (const [productId, qty] of byProduct) {
-      await lockProduct(db, orgId, productId);
-      await db.insert(stockMovements).values({
-        id: uuidv7(),
-        orgId,
-        branchId: sale.branchId,
-        productId,
-        type: "return",
-        qtyDelta: qty,
-        reference: sale.id,
-        reason: "remboursement de vente",
-        createdById: userId,
-      });
+    // 0022: replay EXACTLY the sale's movements in reverse (variant, lot and
+    // recipe ingredients included). Legacy sales without movements fall back
+    // to the historical per-product restoration from the sale lines.
+    const reversed = await reverseSaleMovements(db, orgId, sale, userId, "remboursement de vente", uuidv7);
+    if (!reversed) {
+      const items = await db
+        .select({ productId: salesItems.productId, qty: salesItems.qty, qtyBase: salesItems.qtyBase, kind: products.kind })
+        .from(salesItems)
+        .leftJoin(products, eq(products.id, salesItems.productId))
+        .where(eq(salesItems.saleId, saleId));
+      const byProduct = new Map<string, number>();
+      for (const it of items) {
+        // Only pre-0022 lines (qty_base NULL) of stocked goods: a 0022 line
+        // without movements is a service/dish that never touched the stock.
+        if (!it.productId || it.qtyBase !== null || it.kind !== "product") continue;
+        byProduct.set(it.productId, (byProduct.get(it.productId) ?? 0) + it.qty);
+      }
+      for (const [productId, qty] of byProduct) {
+        await lockProduct(db, orgId, productId);
+        await db.insert(stockMovements).values({
+          id: uuidv7(),
+          orgId,
+          branchId: sale.branchId,
+          productId,
+          type: "return",
+          qtyDelta: qty,
+          reference: sale.id,
+          reason: "remboursement de vente",
+          createdById: userId,
+        });
+      }
     }
 
     // Statut remboursé.
