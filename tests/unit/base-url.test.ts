@@ -72,4 +72,18 @@ describe("resolveTrustedOrigins (ADR-0012 follow-up — production alias domain)
   it("returns an empty list when nothing is configured (keep default)", () => {
     expect(resolveTrustedOrigins({})).toEqual([]);
   });
+
+  it("in production, BOTH the custom domain and the vercel.app alias allow sign-in", () => {
+    const origins = resolveTrustedOrigins({
+      VERCEL_ENV: "production",
+      VERCEL_URL: "vanny-manager-abc123-theoxbloodedit-7035.vercel.app",
+      VERCEL_PROJECT_PRODUCTION_URL: "vannymanagerpro.space",
+      APP_PRODUCTION_URL: "https://vanny-manager-pro.vercel.app",
+    });
+    expect(origins).toContain("https://www.vannymanagerpro.space");
+    expect(origins).toContain("https://vannymanagerpro.space");
+    expect(origins).toContain("https://vanny-manager-pro.vercel.app");
+    expect(origins).toContain("https://vanny-manager-abc123-theoxbloodedit-7035.vercel.app");
+    expect(new Set(origins).size).toBe(origins.length);
+  });
 });
