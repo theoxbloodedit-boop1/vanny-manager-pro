@@ -333,3 +333,180 @@ describe("email surface guard (ADR-0016)", () => {
     expect(res.status).toBe(200);
   });
 });
+
+// ---------------------------------------------------------------------------
+// B1 (launch audit) — « Mot de passe oublié » : self-serve email reset +
+// ASSISTED recovery for WhatsApp accounts (ADR-0014 §4.3).
+// ---------------------------------------------------------------------------
+
+describe("B1 — mot de passe oublié (email + assistance opérateur)", () => {
+  const PUBLIC = "https://vanny-public.example";
+  let operator: { headers: Headers };
+
+  async function signIn(email: string, password: string) {
+    const res = (await getAuth().api.signInEmail({
+      body: { email, password },
+      asResponse: true,
+      returnHeaders: true,
+    })) as unknown as Response;
+    return res;
+  }
+
+  function tokenOf(link: string): string {
+    const t = new URL(link).searchParams.get("token");
+    if (!t) throw new Error(`no token in ${link}`);
+    return t;
+  }
+
+  beforeAll(async () => {
+    process.env.APP_PRODUCTION_URL = PUBLIC;
+    const res = await signIn(OPERATOR_EMAIL, "S3cure!pass");
+    const cookie = res.headers.get("set-cookie")?.split(";")[0];
+    if (!cookie) throw new Error("operator sign-in failed");
+    operator = { headers: new Headers({ cookie }) };
+    takeCapturedMails();
+  });
+
+  afterAll(() => {
+    delete process.env.APP_PRODUCTION_URL;
+  });
+
+  it("public support info: email reset available under a real transport", async () => {
+    const { getPublicSupportInfo } = await import("../../src/server/password-recovery");
+    const info = await getPublicSupportInfo();
+    expect(info.emailReset).toBe(true); // MAIL_TRANSPORT=capture outside production
+    expect(typeof info.supportPhone).toBe("string");
+  });
+
+  it("email account: the mail carries a public single-use link; reset works once and logs out other devices", async () => {
+    const user = await emailSignup("Oublieuse", "oublieuse@example.cd");
+    expect((await getMe(user.headers)).authenticated).toBe(true);
+    takeCapturedMails();
+
+    await getAuth().api.requestPasswordReset({ body: { email: "oublieuse@example.cd" } });
+    const mails = takeCapturedMails().filter((m) => m.to === "oublieuse@example.cd");
+    expect(mails).toHaveLength(1);
+    const link = mails[0]!.url!;
+    // Stable public domain + our page — never the deployment URL / API path.
+    expect(link.startsWith(`${PUBLIC}/auth/nouveau-mot-de-passe?token=`)).toBe(true);
+
+    const token = tokenOf(link);
+    await getAuth().api.resetPassword({ body: { token, newPassword: "Nouveau2026" } });
+
+    // Old session revoked, old password refused, new one accepted.
+    expect((await getMe(user.headers)).authenticated).toBe(false);
+    expect((await signIn("oublieuse@example.cd", "S3cure!pass")).status).toBe(401);
+    expect((await signIn("oublieuse@example.cd", "Nouveau2026")).status).toBe(200);
+
+    // Single-use.
+    await expect(
+      getAuth().api.resetPassword({ body: { token, newPassword: "Encore2026x" } }),
+    ).rejects.toMatchObject({ body: { code: "INVALID_TOKEN" } });
+  });
+
+  it("unknown email: same answer, nothing sent (no account enumeration)", async () => {
+    const r = await getAuth().api.requestPasswordReset({ body: { email: "personne@example.cd" } });
+    expect(r.status).toBe(true);
+    expect(takeCapturedMails()).toHaveLength(0);
+  });
+
+  it("WhatsApp account: the public endpoint never sends anything (no mailbox)", async () => {
+    await getAuth().api.requestPasswordReset({
+      body: { email: `243971234567@${PHONE_VIRTUAL_DOMAIN}` },
+    });
+    expect(takeCapturedMails()).toHaveLength(0);
+  });
+
+  it("a non-operator cannot issue a recovery link (403)", async () => {
+    const { operatorIssueResetLink } = await import("../../src/server/password-recovery");
+    const stranger = await emailSignup("Pirate", "pirate@example.cd");
+    await expect(
+      operatorIssueResetLink(stranger.headers, { phone: "0971234567", reason: "je veux entrer" }),
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("operator: link for the WhatsApp account — no mail, audited, WhatsApp-ready, single-use", async () => {
+    const { operatorIssueResetLink, RESET_LINK_ACTION } = await import(
+      "../../src/server/password-recovery"
+    );
+    takeCapturedMails(); // drain sign-up verification mails from earlier tests
+    const issued = await operatorIssueResetLink(operator.headers, {
+      phone: "097 123 4567",
+      reason: "Client rappelé sur son numéro WhatsApp — identité confirmée",
+    });
+    expect(issued.phone).toBe("+243971234567");
+    expect(issued.link.startsWith(`${PUBLIC}/auth/nouveau-mot-de-passe?token=`)).toBe(true);
+    expect(issued.whatsappUrl?.startsWith("https://wa.me/243971234567?text=")).toBe(true);
+    expect(decodeURIComponent(issued.whatsappUrl!)).toContain(issued.link);
+    expect(new Date(issued.expiresAt).getTime()).toBeGreaterThan(Date.now() + 55 * 60_000);
+    // Captured for the operator, never mailed.
+    expect(takeCapturedMails()).toHaveLength(0);
+
+    // Append-only audit row: real operator id + reason.
+    const c = await admin.connect();
+    try {
+      const audit = await c.query(
+        `SELECT a.action, a.reason, a.operator_id, u.email AS op_email
+           FROM manual_approvals a JOIN "user" u ON u.id = a.operator_id
+          WHERE a.operation_id = $1`,
+        [issued.operationId],
+      );
+      expect(audit.rows).toHaveLength(1);
+      expect(audit.rows[0].action).toBe(RESET_LINK_ACTION);
+      expect(audit.rows[0].op_email).toBe(OPERATOR_EMAIL);
+    } finally {
+      c.release();
+    }
+
+    // Dashboard: listed under recovery links; approval state unaffected.
+    const lists = await listPhoneApprovals(operator.headers);
+    expect(lists.recentResets.some((r) => r.phone === "+243971234567")).toBe(true);
+    expect(
+      lists.recent.find((r) => r.phone === "+243971234567")?.action,
+    ).toBe("approve");
+
+    // The customer uses it: new password works by phone, link is single-use.
+    const token = tokenOf(issued.link);
+    await getAuth().api.resetPassword({ body: { token, newPassword: "Maman2026ok" } });
+    expect((await signInByPhone({ phone: "0971234567", password: "Maman2026ok" })).status).toBe(200);
+    await expect(
+      signInByPhone({ phone: "0971234567", password: "S3cure!pass" }),
+    ).rejects.toMatchObject({ status: 401 });
+    await expect(
+      getAuth().api.resetPassword({ body: { token, newPassword: "Autre2026xx" } }),
+    ).rejects.toMatchObject({ body: { code: "INVALID_TOKEN" } });
+  });
+
+  it("operator: refused for another operator account, unknown number 404, missing reason 400", async () => {
+    const { operatorIssueResetLink } = await import("../../src/server/password-recovery");
+    await expect(
+      operatorIssueResetLink(operator.headers, { email: OPERATOR_EMAIL, reason: "prise de contrôle" }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      operatorIssueResetLink(operator.headers, { phone: "0999999999", reason: "numéro inconnu" }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      operatorIssueResetLink(operator.headers, { phone: "0971234567", reason: "x" }),
+    ).rejects.toBeInstanceOf(ZodError);
+  });
+
+  it("an expired link is refused", async () => {
+    const { operatorIssueResetLink } = await import("../../src/server/password-recovery");
+    const issued = await operatorIssueResetLink(operator.headers, {
+      email: "oublieuse@example.cd",
+      reason: "Cliente rappelée — identité confirmée",
+    });
+    const c = await admin.connect();
+    try {
+      await c.query(
+        `UPDATE verification SET expires_at = now() - interval '1 minute' WHERE identifier = $1`,
+        [`reset-password:${tokenOf(issued.link)}`],
+      );
+    } finally {
+      c.release();
+    }
+    await expect(
+      getAuth().api.resetPassword({ body: { token: tokenOf(issued.link), newPassword: "Tardif2026x" } }),
+    ).rejects.toMatchObject({ body: { code: "INVALID_TOKEN" } });
+  });
+});

@@ -212,6 +212,7 @@ export async function listPhoneApprovals(headers: Headers): Promise<{
   pending: PendingPhoneUser[];
   pendingEmail: PendingEmailUser[];
   recent: RecentApproval[];
+  recentResets: RecentResetLink[];
 }> {
   await requireOperator(headers);
   const db = getAuthDb();
@@ -286,7 +287,13 @@ export async function listPhoneApprovals(headers: Headers): Promise<{
         createdAt: manualApprovals.createdAt,
       })
       .from(manualApprovals)
-      .where(inArray(manualApprovals.userId, approvedRows.map((u) => u.id)))
+      .where(
+        and(
+          inArray(manualApprovals.userId, approvedRows.map((u) => u.id)),
+          // Approval state only — recovery links have their own list below.
+          inArray(manualApprovals.action, ["approve", "revoke"]),
+        ),
+      )
       .orderBy(desc(manualApprovals.createdAt));
 
     const latestByUser = new Map<string, (typeof auditRows)[number]>();
@@ -310,7 +317,33 @@ export async function listPhoneApprovals(headers: Headers): Promise<{
     }
   }
 
-  return { pending, pendingEmail, recent };
+  // ADR-0014 §4.3: the last recovery links issued (traceability for the team).
+  const resetRows = await db
+    .select({
+      name: users.name,
+      phone: users.phone,
+      email: users.email,
+      reason: manualApprovals.reason,
+      operatorId: manualApprovals.operatorId,
+      at: manualApprovals.createdAt,
+    })
+    .from(manualApprovals)
+    .innerJoin(users, eq(users.id, manualApprovals.userId))
+    .where(eq(manualApprovals.action, "password_reset_link"))
+    .orderBy(desc(manualApprovals.createdAt))
+    .limit(10);
+  const recentResets: RecentResetLink[] = resetRows.map((r) => ({ ...r }));
+
+  return { pending, pendingEmail, recent, recentResets };
+}
+
+export interface RecentResetLink {
+  name: string;
+  phone: string | null;
+  email: string;
+  reason: string;
+  operatorId: string;
+  at: Date;
 }
 
 /**

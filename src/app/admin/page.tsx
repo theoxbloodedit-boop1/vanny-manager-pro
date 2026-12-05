@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -888,6 +889,18 @@ export default function AdminPage() {
           {section === "settings" && me.data.organization ? (
             <div className="space-y-5">
               <div><h1 className="text-lg font-extrabold tracking-tight">Paramètres entreprise</h1><p className="text-sm text-muted-foreground">Réglages de calendrier appliqués aux rapports de toute l’organisation.</p></div>
+              {me.data.access?.canPayOnline && (
+                <Link
+                  href="/abonnement"
+                  className="flex min-h-16 items-center justify-between gap-3 rounded-card border border-border bg-background p-4 shadow-card"
+                >
+                  <span>
+                    <span className="block text-sm font-extrabold">Abonnement VANNY</span>
+                    <span className="text-xs text-muted-foreground">Voir et payer mon abonnement (M-Pesa, Airtel, Orange)</span>
+                  </span>
+                  <span className="rounded-control bg-primary px-3 py-2 text-xs font-bold text-white">Payer</span>
+                </Link>
+              )}
               <OrganizationTimezonePanel timezone={me.data.organization.timezone ?? "Africa/Kinshasa"} />
               <PosModePanel value={me.data.organization.posMode ?? "free"} />
               <NotificationPrefsPanel mutes={me.data.notificationMutes ?? []} />

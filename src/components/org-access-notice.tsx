@@ -1,8 +1,10 @@
-import { Ban, Eye, Info, LogOut, MessageCircle, Phone, ShieldAlert } from "lucide-react";
+import Link from "next/link";
+import { Ban, Eye, Info, LogOut, MessageCircle, Phone, ShieldAlert, Smartphone } from "lucide-react";
 import type { AccessInfo } from "@/server/access";
 
 /** Minimal shape read from /api/me (`me.access`). */
-export type ClientAccess = Pick<AccessInfo, "level" | "source" | "banner" | "note" | "supportPhone" | "paymentInstructions">;
+export type ClientAccess = Pick<AccessInfo, "level" | "source" | "banner" | "note" | "supportPhone" | "paymentInstructions"> &
+  Partial<Pick<AccessInfo, "canPayOnline">>;
 
 function waLink(phone: string): string | null {
   const digits = phone.replace(/\D/g, "");
@@ -56,6 +58,14 @@ export function OrgAccessBanner({ access }: { access: ClientAccess | null | unde
       <div className="min-w-0 space-y-1">
         <h2 className="text-sm font-extrabold">{b.title}</h2>
         <p className="text-sm leading-6">{b.message}</p>
+        {access.canPayOnline && access.source !== "manual" && (
+          <Link
+            href="/abonnement"
+            className="mt-1 inline-flex min-h-11 items-center gap-2 rounded-control bg-primary px-4 py-2 text-sm font-extrabold text-white shadow-sm"
+          >
+            <Smartphone className="size-4" aria-hidden /> Payer maintenant (M-Pesa, Airtel, Orange)
+          </Link>
+        )}
         {access.paymentInstructions && access.source !== "manual" && (
           <p className="text-sm leading-6 whitespace-pre-line">{access.paymentInstructions}</p>
         )}

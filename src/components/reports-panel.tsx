@@ -11,11 +11,13 @@ import {
   UserRound,
   ArrowUpRight,
   ArrowDownRight,
+  Download,
 } from "lucide-react";
 import { formatMinor, type Currency } from "@/lib/money";
 import {
   ApiErrorText,
   Badge,
+  Button,
   Card,
   EmptyState,
   Field,
@@ -99,6 +101,37 @@ export function ReportsPanel() {
   });
 
   const r = report.data;
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string>();
+
+  /** B3 — download the Excel file of the current filters. */
+  async function downloadExcel() {
+    setExporting(true);
+    setExportError(undefined);
+    try {
+      const params = new URLSearchParams({ period });
+      if (branchId) params.set("branchId", branchId);
+      const res = await fetch(`/api/reports/export?${params.toString()}`, { cache: "no-store" });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { message?: string };
+        throw new Error(data.message || "Le fichier n’a pas pu être créé.");
+      }
+      const disposition = res.headers.get("Content-Disposition") ?? "";
+      const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "VANNY-export.xlsx";
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Erreur inattendue");
+    } finally {
+      setExporting(false);
+    }
+  }
 
   return (
     <div className="space-y-5">
@@ -133,6 +166,17 @@ export function ReportsPanel() {
               <p className="flex h-11 items-center rounded-control bg-surface-inset px-3 text-sm font-semibold">{branches.data[0].name}</p>
             </Field>
           ) : null}
+        </div>
+        <div className="mt-4 border-t border-border pt-4">
+          <Button variant="outline" className="min-h-12 w-full sm:w-auto" loading={exporting} onClick={downloadExcel}>
+            <Download className="size-4" aria-hidden />
+            Télécharger en Excel
+          </Button>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Ventes, stock, dépenses (et produits, clients pour le propriétaire) de la période choisie.
+            Le fichier s’ouvre avec Excel ou Google Sheets. Gardez une copie chaque mois.
+          </p>
+          <ApiErrorText error={exportError} />
         </div>
       </Card>
 

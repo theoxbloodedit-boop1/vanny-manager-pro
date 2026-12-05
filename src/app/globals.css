@@ -31,6 +31,9 @@
   /* Sémantique */
   --color-accent: #e5252c;
   --color-accent-soft: #fdebec;
+  /* Error / danger tone = brand red (classes bg-danger-soft, text-danger… were used without a token). */
+  --color-danger: var(--color-accent);
+  --color-danger-soft: var(--color-accent-soft);
   --color-success: #12833b;
   --color-success-soft: #e9f7ef;
   --color-warning: #b45309;

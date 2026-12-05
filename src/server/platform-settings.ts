@@ -15,16 +15,23 @@ import { eq } from "drizzle-orm";
 import * as z from "zod";
 import { getAuthDb, type AuthDb } from "../auth/db";
 import { platformSettings } from "../db/schema/platform";
-import { PLATFORM_PLANS, type PlanDef } from "./plans";
+import { PLATFORM_PLANS, TRIAL_DAYS_DEFAULT, type PlanDef } from "./plans";
+import { defaultSupportPhone } from "../lib/contact";
 
 export const SETTINGS_KEY = "crm";
-export const PLAN_CODES = ["free", "pro", "enterprise"] as const;
+export const PLAN_CODES = ["free", "pro", "duo", "enterprise"] as const;
 export type PlanCode = (typeof PLAN_CODES)[number];
 
 const planSchema = z.object({
   /** Monthly price, minor units (USD cents). 0 = free. */
   amountMinor: z.number().int().min(0).max(100_000_00),
   seats: z.number().int().min(1).max(1000),
+  /**
+   * Monthly price in Congolese francs (whole FC), for online payment in FC.
+   * 0 = FC not offered for this plan. Never derived from the USD price:
+   * USD and CDF are never converted (exchange rates move every day).
+   */
+  amountCdfMinor: z.number().int().min(0).max(1_000_000_000).default(0),
 });
 
 export const crmSettingsSchema = z.object({
@@ -36,7 +43,7 @@ export const crmSettingsSchema = z.object({
   graceDays: z.number().int().min(0).max(90),
   /** Days BEFORE the due date when the client starts seeing a reminder. */
   reminderDays: z.number().int().min(0).max(60),
-  plans: z.object({ free: planSchema, pro: planSchema, enterprise: planSchema }),
+  plans: z.object({ free: planSchema, pro: planSchema, duo: planSchema, enterprise: planSchema }),
   /** WhatsApp / phone number shown to clients to pay or get help. */
   supportPhone: z.string().trim().max(40).regex(/^[+0-9 ()-]*$/, "Numéro invalide."),
   /** Payment instructions shown to clients (e.g. "M-Pesa 0812… au nom de…"). */
@@ -46,21 +53,24 @@ export type CrmSettings = z.infer<typeof crmSettingsSchema>;
 
 function envTrialDays(): number {
   const n = Number.parseInt(process.env.PLATFORM_TRIAL_DAYS ?? "", 10);
-  return Number.isInteger(n) && n >= 1 && n <= 365 ? n : 30;
+  return Number.isInteger(n) && n >= 1 && n <= 365 ? n : TRIAL_DAYS_DEFAULT;
 }
 
 export function defaultCrmSettings(): CrmSettings {
   const p = (code: PlanCode) => ({
     amountMinor: PLATFORM_PLANS[code]!.amountMinor,
     seats: PLATFORM_PLANS[code]!.seats,
+    amountCdfMinor: 0,
   });
   return {
     trialDays: envTrialDays(),
-    trialPlan: "pro",
+    // Everything unlocked during the trial (activity limits never apply to a
+    // trialing subscription anyway, see plan-limits.ts).
+    trialPlan: "enterprise",
     graceDays: 7,
     reminderDays: 7,
-    plans: { free: p("free"), pro: p("pro"), enterprise: p("enterprise") },
-    supportPhone: process.env.PLATFORM_SUPPORT_PHONE?.trim().slice(0, 40) ?? "",
+    plans: { free: p("free"), pro: p("pro"), duo: p("duo"), enterprise: p("enterprise") },
+    supportPhone: defaultSupportPhone(),
     paymentInstructions: "",
   };
 }
@@ -80,6 +90,8 @@ export function mergeCrmSettings(stored: unknown): CrmSettings {
     const r = planSchema.safeParse(plans[code]);
     if (r.success) out.plans[code] = r.data;
   }
+  // An empty support number would leave clients with no way to reach VANNY.
+  if (!out.supportPhone) out.supportPhone = defaultSupportPhone();
   return out;
 }
 

@@ -124,8 +124,9 @@ export function PaymentForm({
         <FormField label="Plan">
           <select className={inputCls} value={plan} onChange={(e) => setPlan(e.target.value)}>
             <option value="">Inchangé</option>
-            <option value="pro">Pro</option>
-            <option value="enterprise">Entreprise</option>
+            <option value="pro">Solo (1 activité)</option>
+            <option value="duo">Duo (2 activités)</option>
+            <option value="enterprise">Illimité</option>
             <option value="free">Gratuit</option>
           </select>
         </FormField>
@@ -249,8 +250,9 @@ export function SubscriptionForm({
         <FormField label="Plan">
           <select className={inputCls} value={plan} onChange={(e) => setPlan(e.target.value)}>
             <option value="free">Gratuit</option>
-            <option value="pro">Pro</option>
-            <option value="enterprise">Entreprise</option>
+            <option value="pro">Solo (1 activité)</option>
+            <option value="duo">Duo (2 activités)</option>
+            <option value="enterprise">Illimité</option>
           </select>
         </FormField>
         <FormField label="Statut">
@@ -591,8 +593,9 @@ export function ReverseForm({ payment, onDone, onCancel }: { payment: PaymentRow
 
 const PLAN_ROWS = [
   ["free", "Gratuit"],
-  ["pro", "Pro"],
-  ["enterprise", "Entreprise"],
+  ["pro", "Solo (1 activité)"],
+  ["duo", "Duo (2 activités)"],
+  ["enterprise", "Illimité"],
 ] as const;
 
 export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDone: () => void }) {
@@ -604,8 +607,15 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
     supportPhone: settings.supportPhone,
     paymentInstructions: settings.paymentInstructions,
     plans: Object.fromEntries(
-      PLAN_ROWS.map(([k]) => [k, { price: String(settings.plans[k].amountMinor / 100), seats: String(settings.plans[k].seats) }]),
-    ) as Record<(typeof PLAN_ROWS)[number][0], { price: string; seats: string }>,
+      PLAN_ROWS.map(([k]) => [
+        k,
+        {
+          price: String(settings.plans[k].amountMinor / 100),
+          priceCdf: String(settings.plans[k].amountCdfMinor ?? 0),
+          seats: String(settings.plans[k].seats),
+        },
+      ]),
+    ) as Record<(typeof PLAN_ROWS)[number][0], { price: string; priceCdf: string; seats: string }>,
   }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -624,7 +634,15 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
         const plans = Object.fromEntries(
           PLAN_ROWS.map(([k]) => {
             const price = Number(f.plans[k].price.replace(",", "."));
-            return [k, { amountMinor: Math.round(price * 100), seats: int(f.plans[k].seats) }];
+            return [
+              k,
+              {
+                amountMinor: Math.round(price * 100),
+                // Francs have no cents: whole number, spaces allowed ("50 000").
+                amountCdfMinor: int(f.plans[k].priceCdf.replace(/[\s\u00a0.]/g, "") || "0"),
+                seats: int(f.plans[k].seats),
+              },
+            ];
           }),
         );
         const body = {
@@ -636,7 +654,7 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
           supportPhone: f.supportPhone.trim(),
           paymentInstructions: f.paymentInstructions.trim(),
         };
-        const bad = [body.trialDays, body.graceDays, body.reminderDays, ...Object.values(plans).flatMap((p) => [p.amountMinor, p.seats])].some(
+        const bad = [body.trialDays, body.graceDays, body.reminderDays, ...Object.values(plans).flatMap((p) => [p.amountMinor, p.amountCdfMinor, p.seats])].some(
           (n) => !Number.isFinite(n) || n < 0,
         );
         if (bad) return setError("Vérifiez les nombres : uniquement des chiffres positifs.");
@@ -661,6 +679,7 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
               <tr>
                 <th className="px-3 py-2">Plan</th>
                 <th className="px-3 py-2">Prix (USD)</th>
+                <th className="px-3 py-2">Prix (FC)</th>
                 <th className="px-3 py-2">Utilisateurs inclus</th>
               </tr>
             </thead>
@@ -681,6 +700,16 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
                     <input
                       className={inputCls}
                       inputMode="numeric"
+                      aria-label={`Prix en francs ${label}`}
+                      placeholder="0"
+                      value={f.plans[k].priceCdf}
+                      onChange={(e) => set({ plans: { ...f.plans, [k]: { ...f.plans[k], priceCdf: e.target.value } } })}
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <input
+                      className={inputCls}
+                      inputMode="numeric"
                       aria-label={`Utilisateurs ${label}`}
                       value={f.plans[k].seats}
                       onChange={(e) => set({ plans: { ...f.plans, [k]: { ...f.plans[k], seats: e.target.value } } })}
@@ -693,7 +722,8 @@ export function SettingsForm({ settings, onDone }: { settings: CrmSettings; onDo
         </div>
         <p className="mt-1.5 text-[0.72rem] text-slate-500">
           Les nouveaux prix s’appliquent aux nouveaux clients et aux changements de plan. Les clients existants gardent leur prix actuel (modifiable
-          dans leur fiche).
+          dans leur fiche). Prix (FC) : prix du paiement en ligne en francs congolais, jamais converti depuis le dollar — laissez 0 pour ne proposer
+          que le dollar.
         </p>
       </section>
 

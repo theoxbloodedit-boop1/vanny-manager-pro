@@ -19,6 +19,8 @@ import { Logo, LogoMark } from "@/components/ui";
 import { Reveal, StaggerGroup, CARD_HOVER } from "@/components/motion";
 import { motion } from "framer-motion";
 
+import { OFFICIAL_EMAIL, OFFICIAL_WHATSAPP, whatsappLink } from "@/lib/contact";
+
 export const dynamic = "force-static";
 
 /**
@@ -173,12 +175,16 @@ const TESTIMONIALS = [
   },
 ] as const;
 
-/** Chiffres de confiance — éléments qui font vendre et rassurent. */
+/**
+ * Chiffres de confiance — uniquement des faits vérifiables (pas de nombre de
+ * clients ni de note inventés : interdit par la loi sur la publicité et
+ * mauvais pour la confiance). À remplacer par les vrais chiffres plus tard.
+ */
 const STATS = [
-  { value: "1 200+", label: "Entrepreneurs actifs" },
-  { value: "4,9/5", label: "Satisfaction moyenne" },
+  { value: "15 jours", label: "D’essai gratuit" },
+  { value: "5 $", label: "Par mois, pour commencer" },
   { value: "2 min", label: "Pour être opérationnel" },
-  { value: "100%", label: "Espaces isolés (RLS)" },
+  { value: "100%", label: "Données séparées par entreprise" },
 ] as const;
 
 function Mockup() {
@@ -272,10 +278,16 @@ export default function HomePage() {
       <header className="sticky top-0 z-40 border-b border-border bg-background/85 backdrop-blur">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
           <Logo />
-          <nav className="flex items-center gap-2">
+          <nav className="flex items-center gap-1 sm:gap-2">
+            <Link
+              href="/tarifs"
+              className="inline-flex min-h-10 items-center rounded-control px-3 text-sm font-semibold text-foreground hover:bg-surface"
+            >
+              Tarifs
+            </Link>
             <Link
               href="/auth"
-              className="inline-flex min-h-10 items-center rounded-control px-3 text-sm font-semibold text-foreground hover:bg-surface"
+              className="hidden min-h-10 items-center rounded-control px-3 text-sm font-semibold text-foreground hover:bg-surface sm:inline-flex"
             >
               Se connecter
             </Link>
@@ -309,21 +321,21 @@ export default function HomePage() {
               VANNY réunit vos ventes, votre stock et votre équipe dans une seule
               application. Une caisse par succursale, des prix en USD et en CDF
               jamais mélangés, et chaque vendeur ne voit que ce qu’il doit voir.
-              Gratuit pour démarrer.
+              15 jours gratuits pour essayer, puis à partir de 5 $ par mois.
             </p>
             <div className="mt-7 flex flex-wrap items-center gap-3">
               <Link
                 href="/auth"
                 className="group inline-flex min-h-12 items-center gap-2 rounded-control bg-primary px-6 text-sm font-bold text-white shadow-pop transition-all duration-300 hover:-translate-y-0.5 hover:bg-primary-hover hover:shadow-float"
               >
-                Créer mon compte — gratuit
+                Essayer 15 jours gratuits
                 <ArrowRight className="size-4 transition-transform duration-300 group-hover:translate-x-1" aria-hidden />
               </Link>
               <Link
-                href="/auth"
+                href="/tarifs"
                 className="inline-flex min-h-12 items-center rounded-control border border-border-strong bg-surface-raised px-6 text-sm font-bold text-foreground transition-all duration-300 hover:-translate-y-0.5 hover:bg-surface"
               >
-                Se connecter
+                Voir les tarifs
               </Link>
             </div>
             <p className="mt-7 text-xs font-medium text-muted-foreground">
@@ -563,6 +575,15 @@ export default function HomePage() {
           <p className="text-xs text-muted-foreground">
             Nous n’affichons jamais une fonctionnalité qui n’existe pas.
           </p>
+          <nav className="flex flex-wrap justify-center gap-4 text-xs text-muted-foreground">
+            <Link href="/tarifs" className="underline">Tarifs</Link>
+            <a href={whatsappLink(OFFICIAL_WHATSAPP, "Bonjour VANNY") ?? "#"} target="_blank" rel="noreferrer" className="underline">
+              WhatsApp {OFFICIAL_WHATSAPP}
+            </a>
+            <a href={`mailto:${OFFICIAL_EMAIL}`} className="underline">{OFFICIAL_EMAIL}</a>
+            <Link href="/conditions" className="underline">Conditions d’utilisation</Link>
+            <Link href="/confidentialite" className="underline">Confidentialité</Link>
+          </nav>
         </div>
       </footer>
     </div>

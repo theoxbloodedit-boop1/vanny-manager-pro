@@ -107,8 +107,8 @@ describe("pure rules", () => {
     const s = mergeCrmSettings({ trialDays: 14, graceDays: -3, plans: { pro: { amountMinor: 1500, seats: 3 }, enterprise: "x" } });
     expect(s.trialDays).toBe(14);
     expect(s.graceDays).toBe(7);
-    expect(s.plans.pro).toEqual({ amountMinor: 1500, seats: 3 });
-    expect(s.plans.enterprise).toEqual({ amountMinor: 10000, seats: 20 });
+    expect(s.plans.pro).toEqual({ amountMinor: 1500, seats: 3, amountCdfMinor: 0 });
+    expect(s.plans.enterprise).toEqual({ amountMinor: 2500, seats: 50, amountCdfMinor: 0 });
   });
 });
 
@@ -256,7 +256,7 @@ describe("settings", () => {
     await updateCrmSettings(adminH, {
       ...settings,
       trialDays: 14,
-      plans: { ...settings.plans, pro: { amountMinor: 1500, seats: 4 } },
+      plans: { ...settings.plans, enterprise: { amountMinor: 1500, seats: 4 } }, // trial runs on Illimité
       supportPhone: "+243 970 000 000",
     });
     const h = await signup("Carla", "carla@shop.cd");
@@ -267,7 +267,8 @@ describe("settings", () => {
     expect(sub.seats).toBe(4);
     expect(sub.daysLeft).toBeGreaterThanOrEqual(13);
     expect(sub.daysLeft).toBeLessThanOrEqual(14);
-    expect(o.plansCatalog.find((p) => p.code === "pro")!.amountMinor).toBe(1500);
+    expect(o.plansCatalog.find((p) => p.code === "enterprise")!.amountMinor).toBe(1500);
+    expect(sub.plan).toBe("enterprise");
     expect((await getMe(h)).access?.supportPhone).toBe("+243 970 000 000");
     await expect(updateCrmSettings(adminH, { ...settings, graceDays: 500 })).rejects.toThrow();
   });

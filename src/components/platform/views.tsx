@@ -170,8 +170,9 @@ const clientFilters: FilterDef<CrmClient>[] = [
     label: "Plan",
     options: [
       { value: "free", label: "Gratuit" },
-      { value: "pro", label: "Pro" },
-      { value: "enterprise", label: "Entreprise" },
+      { value: "pro", label: "Solo (1 activité)" },
+      { value: "duo", label: "Duo (2 activités)" },
+      { value: "enterprise", label: "Illimité" },
     ],
     match: (c, v) => c.subscription?.plan === v,
   },

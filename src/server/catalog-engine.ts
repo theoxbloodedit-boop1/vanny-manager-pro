@@ -48,6 +48,7 @@ import {
 import { ApiError, isUniqueViolation } from "./errors";
 import { requireActiveOrg } from "./members";
 import { insertActivityWithCategories } from "./activity-seed";
+import { assertCanReactivate } from "./plan-limits";
 import { authorize } from "./rbac/authorize";
 import { lockProduct } from "./inventory";
 import {
@@ -405,6 +406,7 @@ export async function updateActivity(headers: Headers, activityId: string, raw: 
       if (dup.length > 0) throw new ApiError(409, "ACTIVITY_EXISTS", "Une activité porte déjà ce nom.");
       patch.name = body.name;
     }
+    if (body.isActive === true) await assertCanReactivate(db, orgId, activityId);
     if (body.isActive !== undefined) patch.isActive = body.isActive;
     if (body.sortOrder !== undefined) patch.sortOrder = body.sortOrder;
     if (Object.keys(patch).length > 0) {

@@ -16,7 +16,7 @@ const securityHeaders = [
       {
         key: "Content-Security-Policy",
         value:
-          "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+          "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
       },
       {
         key: "Strict-Transport-Security",
@@ -30,7 +30,10 @@ const securityHeaders = [
       {
         key: "Permissions-Policy",
         value:
-          "camera=(), microphone=(), geolocation=(), payment=(), accelerometer=(), gyroscope=()",
+          // 0025 — microphone=(self): voice notes in the team chat (our own
+          // origin only, never an embedded third party). Photos use the
+          // native file picker / camera app, which needs no permission here.
+          "camera=(), microphone=(self), geolocation=(), payment=(), accelerometer=(), gyroscope=()",
       },
       { key: "X-Content-Type-Options", value: "nosniff" },
     ],
@@ -47,6 +50,15 @@ const securityHeaders = [
     source: "/api/products/:id/image",
     headers: [
       { key: "Content-Security-Policy", value: "default-src 'none'; sandbox" },
+      { key: "X-Content-Type-Options", value: "nosniff" },
+      { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ],
+  },
+  /** 0025 — chat attachments: same opaque-origin policy (media allowed for <audio>). */
+  {
+    source: "/api/chat/attachments/:id",
+    headers: [
+      { key: "Content-Security-Policy", value: "default-src 'none'; media-src 'self'; sandbox" },
       { key: "X-Content-Type-Options", value: "nosniff" },
       { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
     ],
