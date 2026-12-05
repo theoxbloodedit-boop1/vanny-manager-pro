@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { signupApprovalRequired } from "./signup-policy";
 import * as z from "zod";
 import { getAuth } from "../auth";
 import { withTenantDb } from "../db/tenant";
@@ -74,7 +75,7 @@ export async function runOnboarding(
   // create an org). A user may onboard when their email is VERIFIED or they
   // are MANUALLY APPROVED (audited operator action; for phone accounts the
   // approval is the trust anchor). Approval never implies emailVerified.
-  if (!session.user.emailVerified) {
+  if (!session.user.emailVerified && signupApprovalRequired()) {
     const approved = await isManuallyApproved(session.user.id);
     if (!approved) {
       throw new ApiError(

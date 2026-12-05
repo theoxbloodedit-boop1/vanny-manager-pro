@@ -39,6 +39,7 @@ interface Me {
     phone?: string | null;
     /** ADR-0014/0016: operator-approved. */
     manuallyApproved?: boolean;
+    cleared?: boolean;
   };
   organization?: { name: string } | null;
   role?: string | null;
@@ -177,7 +178,7 @@ export default function PostAuthPage() {
   if (me.organization) return null; // redirecting to /admin
 
   const isPhoneUser = !!me.user?.phone;
-  const verified = !!me.user?.emailVerified || !!me.user?.manuallyApproved;
+  const verified = !!me.user?.cleared || !!me.user?.emailVerified || !!me.user?.manuallyApproved;
   const hasInvitation = invitations.data && invitations.data.length > 0;
 
   return (

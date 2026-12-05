@@ -1,4 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
+import { isClearedToAct } from "../server/signup-policy";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { organization } from "better-auth/plugins";
@@ -40,7 +41,7 @@ export async function canUserCreateOrganization(userId: string): Promise<boolean
     .where(eq(users.id, userId))
     .limit(1);
   const u = rows[0];
-  return !!u && (u.emailVerified || u.manuallyApproved);
+  return !!u && isClearedToAct(u);
 }
 
 /**

@@ -369,7 +369,7 @@ export default function SalesPage() {
 
   const me = useQuery<{
     authenticated?: boolean;
-    user?: { id?: string; name?: string; emailVerified?: boolean; manuallyApproved?: boolean };
+    user?: { id?: string; name?: string; emailVerified?: boolean; manuallyApproved?: boolean; cleared?: boolean };
     role?: string | null;
     permissions?: string[];
     organization?: { name?: string; brandName?: string | null; posMode?: "free" | "simple" | "expert" } | null;
@@ -407,7 +407,7 @@ export default function SalesPage() {
   // 0023 — sale rhythm: imposed by the Owner, or the seller's own last choice.
   const forcedMode = me.data?.organization?.posMode === "simple" || me.data?.organization?.posMode === "expert" ? me.data.organization.posMode : null;
   const canUseProtectedOperations = Boolean(
-    me.data && (me.data.role === "owner" || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
+    me.data && (me.data.role === "owner" || me.data.user?.cleared || me.data.user?.emailVerified || me.data.user?.manuallyApproved),
   );
   const approvalBlocked = Boolean(me.data?.authenticated && !canUseProtectedOperations);
   const canApplyManualDiscount = me.data?.permissions?.includes("sales.discount") ?? false;
