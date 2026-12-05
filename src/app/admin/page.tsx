@@ -834,7 +834,7 @@ export default function AdminPage() {
                   Points de vente et accès par membre.
                 </p>
               </div>
-              <Card title="Succursales" subtitle="Chaque succursale peut accueillir ses propres caisses plus tard." icon={Store}>
+              <Card title="Succursales" subtitle="Une succursale = un lieu de vente (une boutique, un dépôt). Chacune a son stock, sa caisse et ses vendeurs. Ce que vous vendez (habits, boissons…) se règle dans Catalogue → Activités." icon={Store}>
                 <div className="space-y-4">
                   {(branches.data?.length ?? 0) === 0 && !branches.isLoading ? (
                     <EmptyState icon={Store} title="Aucune succursale" hint="Ajoutez votre premier point de vente ci-dessous." />

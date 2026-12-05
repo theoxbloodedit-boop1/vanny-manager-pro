@@ -97,6 +97,40 @@ body {
   outline-offset: 2px;
 }
 
+/* Toucher net sur téléphone : pas de flash gris, pas de délai de 300 ms. */
+button,
+a,
+[role="button"],
+summary,
+label {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Retour visuel « c'est fait » (vente validée, article ajouté). */
+@keyframes pop-in {
+  0% { transform: scale(0.6); opacity: 0; }
+  60% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); }
+}
+@keyframes bump {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.18); }
+  100% { transform: scale(1); }
+}
+@keyframes fade-up {
+  from { transform: translateY(8px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.animate-pop-in { animation: pop-in 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.2) both; }
+.animate-bump { animation: bump 0.3s ease-out; }
+.animate-fade-up { animation: fade-up 0.25s ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .animate-pop-in,
+  .animate-bump,
+  .animate-fade-up { animation: none; }
+}
+
 /* Money must never jitter: tabular figures everywhere amounts are shown. */
 .tabular-nums {
   font-weight: 500;

@@ -188,6 +188,18 @@ export async function startPostgres(suite: SuiteName = "isolation"): Promise<Poo
   // Migration 0021 (CRM access control + settings).
   await admin.query(`GRANT SELECT, INSERT, UPDATE ON TABLE platform_settings TO auth_app`);
 
+  // Production parity (Neon role vanny_tenant_app, diagnostic 2026-12-05):
+  // the tenant role has NO access to identity / control-plane tables. Any
+  // tenant-path code reading them must fail here, not only in production.
+  await admin.query(
+    `REVOKE ALL ON TABLE
+       "user", "session", "account", "verification", manual_approvals,
+       operator_token_issuances, operator_token_revocations, billing_events,
+       subscriptions, platform_access_log, platform_client_notes,
+       platform_payments, platform_settings
+     FROM tenant_app`,
+  );
+
   return admin;
 }
 

@@ -162,8 +162,11 @@ describe("access control", () => {
          VALUES (gen_random_uuid(), $1, 100, 'USD', 'cash', 1, now(), 'probe')`,
         [orgA.orgId],
       );
-      const r = await tenant.query(`SELECT count(*)::int AS n FROM platform_payments`);
-      expect(r.rows[0].n).toBe(0);
+      // RLS hides every row — or, with production grants, the read is refused.
+      const n = await tenant
+        .query(`SELECT count(*)::int AS n FROM platform_payments`)
+        .then((r) => r.rows[0].n as number, (e: Error) => (/permission denied/.test(e.message) ? 0 : Promise.reject(e)));
+      expect(n).toBe(0);
       await expect(
         tenant.query(
           `INSERT INTO platform_client_notes (id, org_id, operator_id, kind, body) VALUES (gen_random_uuid(), $1, 'x', 'note', 'x')`,

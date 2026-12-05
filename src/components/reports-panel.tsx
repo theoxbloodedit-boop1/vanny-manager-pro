@@ -119,14 +119,20 @@ export function ReportsPanel() {
               ))}
             </Select>
           </Field>
-          <Field label="Succursale">
-            <Select value={branchId} onChange={(e) => setBranchId(e.target.value)}>
-              <option value="">Toutes les succursales</option>
-              {branches.data?.map((b) => (
-                <option key={b.id} value={b.id}>{b.name}</option>
-              ))}
-            </Select>
-          </Field>
+          {(branches.data?.length ?? 0) > 1 ? (
+            <Field label="Succursale (boutique)">
+              <Select value={branchId} onChange={(e) => setBranchId(e.target.value)}>
+                <option value="">Toutes les boutiques</option>
+                {branches.data?.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </Select>
+            </Field>
+          ) : branches.data?.[0] ? (
+            <Field label="Boutique">
+              <p className="flex h-11 items-center rounded-control bg-surface-inset px-3 text-sm font-semibold">{branches.data[0].name}</p>
+            </Field>
+          ) : null}
         </div>
       </Card>
 

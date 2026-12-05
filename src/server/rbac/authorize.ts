@@ -1,6 +1,7 @@
 import { eq, and } from "drizzle-orm";
 import type { TenantDb } from "../../db/tenant";
 import { members, users } from "../../db/schema/auth";
+import { getAuthDb } from "../../auth/db";
 import { memberControls } from "../../db/schema/team";
 import { branchAccess } from "../../db/schema/org";
 import { enforceOrgAccess, OrgAccessError } from "../access";
@@ -85,8 +86,12 @@ export async function resolveRole(
  * neither verified nor approved, and must not be locked out by a deploy.
  * Review them first (see docs/runbooks/f1-unapproved-owners.md).
  */
-async function ensureApprovalInEffect(db: TenantDb, userId: string): Promise<void> {
-  const rows = await db
+async function ensureApprovalInEffect(userId: string): Promise<void> {
+  // The platform `user` row is read through the AUTH role, never the tenant
+  // role: in production the tenant role (vanny_tenant_app) has no access to
+  // identity tables (least privilege). A fresh autocommit read on its own
+  // connection still sees the latest COMMITTED revocation — every call.
+  const rows = await getAuthDb()
     .select({
       emailVerified: users.emailVerified,
       manuallyApproved: users.manuallyApproved,
@@ -145,7 +150,7 @@ export async function authorize(
   // effect. Checked on every call so a revocation takes effect immediately.
   const roles = parseRoleList(roleStr);
   if (!roles.includes("owner")) {
-    await ensureApprovalInEffect(db, ctx.userId);
+    await ensureApprovalInEffect(ctx.userId);
     // 0023 — a suspended / removed employee is blocked on EVERY action,
     // immediately (no reconnection needed). The Owner can never be suspended.
     if (membership.status !== "active") {

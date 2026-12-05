@@ -70,8 +70,54 @@ export function toHttpError(e: unknown): HttpErrorInfo {
     }
   }
 
-  // Unknown → generic 500. Never leak internals to the client.
-  return { status: 500, error: "INTERNAL", message: "Unexpected server error." };
+  // Unknown → generic 500. Never leak data to the client: only a short
+  // diagnostic reference (error class + schema identifier), enough for the
+  // support to find the cause from a simple screenshot.
+  return {
+    status: 500,
+    error: "INTERNAL",
+    message: `Le serveur a rencontré un problème. Rien n'a été enregistré. Réessayez dans un instant ; si cela continue, envoyez cette référence au support : ${diagnosticRef(e)}`,
+  };
+}
+
+/**
+ * Short, data-free reference for a 5xx: "PG-42703 qty_base · 3F9K2A".
+ * - Postgres errors: SQLSTATE + the quoted schema identifier (table, column,
+ *   constraint) from the message — never values, never row data.
+ * - Other errors: the error class name (TypeError…).
+ * The trailing random tag correlates the screenshot with the server log line.
+ */
+export function diagnosticRef(e: unknown): string {
+  const tag = Math.random().toString(36).slice(2, 8).toUpperCase();
+  // Database unreachable / waking up (Neon scale-to-zero, network): say so.
+  for (let c: unknown = e, d = 0; d < 5 && c && typeof c === "object"; d++) {
+    const m = (c as { message?: unknown }).message;
+    const code = (c as { code?: unknown }).code;
+    if (
+      (typeof m === "string" && /timeout exceeded when trying to connect|Connection terminated|connect ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ECONNRESET/i.test(m)) ||
+      (typeof code === "string" && /^(ETIMEDOUT|ECONNREFUSED|ENOTFOUND|ECONNRESET)$/.test(code))
+    ) {
+      return `DB-CONNEXION · ${tag}`;
+    }
+    c = (c as { cause?: unknown }).cause;
+  }
+  let cur: unknown = e;
+  for (let depth = 0; depth < 5 && cur && typeof cur === "object"; depth++) {
+    const o = cur as { code?: unknown; message?: unknown; constraint?: unknown; table?: unknown; column?: unknown; cause?: unknown };
+    if (typeof o.code === "string" && /^[0-9A-Z]{5}$/.test(o.code)) {
+      const msg = typeof o.message === "string" ? o.message : "";
+      const ident =
+        (typeof o.constraint === "string" && o.constraint) ||
+        (typeof o.column === "string" && o.column) ||
+        msg.match(/"([A-Za-z0-9_.]{1,63})"/)?.[1] ||
+        (typeof o.table === "string" && o.table) ||
+        "";
+      return `PG-${o.code}${ident ? ` ${ident}` : ""} · ${tag}`;
+    }
+    cur = o.cause;
+  }
+  const name = e instanceof Error ? e.name : typeof e;
+  return `${name === "Error" ? "ERR" : name} · ${tag}`;
 }
 
 /**
@@ -87,7 +133,7 @@ export function handleApi(
       return NextResponse.json(result ?? { ok: true });
     } catch (e) {
       const err = toHttpError(e);
-      if (err.status >= 500) console.error("[api] unhandled:", e);
+      if (err.status >= 500) console.error("[api] unhandled:", req.method, new URL(req.url).pathname, err.message, e);
       return NextResponse.json(
         { error: err.error, message: err.message },
         { status: err.status },
@@ -111,7 +157,7 @@ export function handleAuthApi(
       return NextResponse.json(result ?? { ok: true });
     } catch (e) {
       const err = toHttpError(e);
-      if (err.status >= 500) console.error("[api] unhandled:", e);
+      if (err.status >= 500) console.error("[api] unhandled:", req.method, new URL(req.url).pathname, err.message, e);
       return NextResponse.json(
         { error: err.error, message: err.message },
         { status: err.status },
